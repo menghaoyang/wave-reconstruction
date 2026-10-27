@@ -1,0 +1,592 @@
+<launch>
+  <!-- RViz 控制：
+    - 默认关闭，因为生成端 launch 已经默认启动 RViz。
+    - 仅在“单独调试重建端”时手动开启。 -->
+  <arg name="rviz_enable" default="false" />
+  <arg name="rviz_config" default="$(find chapter10_tutorials)/rviz/wave_fit_surface_view.rviz" />
+
+  <!-- 重建流程选择：
+    - reconstruction_method：主算法选择（具体支持项以节点实现为准，如 fft/grid/mls/spec_ls/poisson/neural/sig/zc）。
+    - fit_only_mode：仅执行拟合路径，按实现跳过完整重建输出。
+    - sig_enable / zc_enable：开启对应的估计分支。 -->
+  <arg name="reconstruction_method" default="fft" />
+  <arg name="fit_only_mode" default="false" />
+  <arg name="sig_enable" default="true" />
+  <arg name="sig_local_enable" default="false" />
+  <arg name="sig_local_series_min_frames" default="8" />
+  <arg name="sig_local_front_band_correct_enable" default="true" />
+  <arg name="sig_local_front_band_count" default="2" />
+  <arg name="sig_local_front_band_recent_amp_min" default="0.35" />
+  <arg name="sig_local_front_band_count_beta" default="0.35" />
+  <arg name="sig_local_front_band_count_gain_max" default="1.18" />
+  <arg name="sig_local_front_band_lift_alpha" default="0.55" />
+  <arg name="zc_enable" default="true" />
+
+  <!-- 空间与几何预处理：
+    - x_min/x_max：下游处理前的 x 方向裁剪范围。
+    - rotation_deg：重建节点内部使用的静态旋转角（若节点逻辑启用）。 -->
+  <arg name="x_min" default="30.0" />
+  <arg name="x_max" default="200.0" />
+  <!-- y 方向裁剪：默认 NaN = 不裁剪（与历史行为一致）。拟合域尺寸扫描需要方域
+       （如 12×12 m）时必须显式给出（生成端保证 y 以 0 为中心），否则 y 会沿用
+       点云全宽，域就不是方的。 -->
+  <arg name="y_min" default="nan" />
+  <arg name="y_max" default="nan" />
+  <arg name="sig_local_band_x_min" default="$(arg x_min)" />
+  <arg name="sig_local_band_x_max" default="$(arg x_max)" />
+  <arg name="sig_local_expected_band_weights" default="[]" />
+  <arg name="sig_local_expected_band_template_time_sec" default="600.0" />
+  <arg name="sig_local_expected_band_online_window_sec" default="600.0" />
+  <arg name="sig_local_expected_band_online_freeze_window_sec" default="120.0" />
+  <arg name="sig_local_expected_band_online_freeze_std_thresh" default="0.02" />
+  <arg name="sig_local_expected_band_online_freeze_drift_thresh" default="0.03" />
+  <arg name="sig_local_expected_band_online_unfreeze_window_sec" default="180.0" />
+  <arg name="sig_local_expected_band_online_unfreeze_drift_thresh" default="0.06" />
+  <arg name="rotation_deg" default="15.0" />
+
+  <!-- 旋转同步/补偿开关：
+    - rot_compensate_enable：在处理端应用输入旋转补偿。
+    - rot_sync_enable：按节点实现与旋转话题/时间进行同步。
+    - rot_topic：姿态输入话题（默认 /wit/imu）。
+    - rot_msg_type：姿态消息类型（auto/imu/float32multiarray）。
+    - image_sync_enable：兼容保留参数（A阶段不再将 image_name 纳入同步触发）。
+    - image_name_topic：图片名异步订阅话题（默认 /wave/image_name）。 -->
+  <arg name="rot_compensate_enable" default="true" />
+  <arg name="rot_sync_enable" default="true" />
+  <arg name="rot_sync_slop" default="0.16" />
+  <arg name="rot_topic" default="/wit/imu" />
+  <arg name="rot_msg_type" default="imu" />
+  <arg name="imu_zero_enable" default="true" />
+  <arg name="imu_zero_init_samples" default="100" />
+  <arg name="imu_zero_from_imu_only" default="true" />
+  <!-- 船艏垂荡补偿：激光雷达安装在船艏，纵摇会引起垂向位移；船长210m时艏距重心约105m -->
+  <arg name="bow_heave_enable" default="true" />
+  <arg name="bow_distance_m" default="105.0" />
+  <!-- IMU 频域积分垂荡（IMU 在船尾驾驶室、LiDAR 在船艏的杠杆臂修正）：
+       - imu_heave_enable=true 时启用，对 linear_acceleration.z 做高通+频域两次积分得到 IMU 处垂荡，
+         再用 sin(pitch)*L_x + sin(roll)*(-L_y) 叠加得到船艏处的垂荡；
+       - 关闭时退回为旧的纯几何 bow_distance_m * sin(pitch) 修正；
+       - imu_lever_arm_x_m / y_m / z_m 为 IMU→LiDAR 在体坐标系下的位移分量（艏向x，左舷y，上方z）；
+       - imu_heave_window_sec 滑窗长度（建议 ≥2 倍最大波周期），imu_heave_highpass_hz 高通截止。 -->
+  <arg name="imu_heave_enable" default="false" />
+  <arg name="imu_heave_window_sec" default="12.0" />
+  <arg name="imu_heave_highpass_hz" default="0.05" />
+  <arg name="imu_lever_arm_x_m" default="$(arg bow_distance_m)" />
+  <arg name="imu_lever_arm_y_m" default="0.0" />
+  <arg name="imu_lever_arm_z_m" default="0.0" />
+  <arg name="image_sync_enable" default="false" />
+  <arg name="image_name_topic" default="/wave/image_name" />
+
+  <!-- UDP->ROS 图片名桥接：
+    - udp_camera_bridge_enable：是否启动 UDP 到 ROS 的桥接节点（默认开启）。
+      默认监听 192.168.100.51:1234，相机端通过 UDP 推送图片名后写入 /wave/image_name。
+      若现场无相机源，可改为 false；CSV 中 image_name 列在无消息时记录为 "N/A"。
+    - udp_camera_ip/udp_camera_port：UDP 监听地址与端口。
+    - udp_camera_buffer_size：单次接收缓冲区大小（字节）。 -->
+  <arg name="udp_camera_bridge_enable" default="true" />
+  <arg name="udp_camera_ip" default="192.168.100.51" />
+  <arg name="udp_camera_port" default="1234" />
+  <arg name="udp_camera_buffer_size" default="1024" />
+
+  <!-- UDP 波要素发送：
+    - udp_enable：是否开启重建结果 UDP 发送。
+    - udp_target_ip/udp_target_port：目标接收端地址与端口。
+    - udp_send_period：发送周期（秒）。 -->
+  <arg name="udp_enable" default="true" />
+  <arg name="udp_target_ip" default="192.168.30.152" />
+  <arg name="udp_target_port" default="1234" />
+  <arg name="udp_send_period" default="1.0" />
+  <arg name="udp_tp_smooth_window"  default="30" />
+  <arg name="udp_dir_smooth_window" default="30" />
+  <!-- Hs 物理上限（m）：超过此值强制截断，世界最大有记录有义波高约 20m -->
+  <arg name="hs_max_m"                   default="20.0" />
+  <!-- Hs 超上限时的回退值（m）：视为噪点驱动后输出此保守默认值 -->
+  <arg name="hs_noise_fallback_m"        default="0.5" />
+  <!-- Hs 噪点可疑阈值（m）：超过此值且 stage_b 有效点不足时发出可疑噪点警告 -->
+  <arg name="hs_noise_suspect_m"         default="5.0" />
+  <!-- Hs 可疑判断时的最小 stage_b 有效点数：小于此值则认为 Hs 由噪点驱动 -->
+  <arg name="hs_noise_suspect_min_points" default="50" />
+  <!-- 潮位写入质量门控：点数不足或z散布过大时不更新潮位（雾天/无效点云保护） -->
+  <arg name="tide_min_points"  default="1" />   <!-- R3.4：50→1（点饥饿极限定标，4 点视场潮位不再静默）；原"小于此值不写入潮位" -->
+  <arg name="tide_max_z_std"   default="2.5" />  <!-- z 标准差上限（m），超过则视为非水面点云 -->
+  <!-- 标准差法有义波高 Hs = 4σ（σ 为单帧点云波面高程 RMS，即"空间快照 4σ"）。
+       ★ 已默认关闭：该估计量属"单帧空间类"，在有限拟合域上被孔径几何性抑制
+       （第 2.6 轮实测：域 50→30 m 误差 −3.6 % → −62 %），单用不可靠。
+       其**修正版**（口径 4σ + 孔径反卷积）改由 /wave/params_hs_apod 发布，
+       见下方 hs_apod_* 参数。sigma 内部仍照常计算（SIG/反卷积需要）。
+       保留开关仅为复现第 2.6 轮原始对照数据。 -->
+  <arg name="hs_std_enable"     default="false" />
+  <arg name="hs_std_clip_sigma" default="0.0" />
+  <!-- 孔径反卷积修正版空间类有义波高（SIG 的改进口径）：
+       Hs_apod = 4σ / k_ap，k_ap 由实测集合谱 + 测向 + 实际点云包围盒反解
+       （见 wave_reconstruction_method_probe_grid.aperture_deconv_factor）。
+       同时消除两处独立偏差：
+         ① SIG 口径：2·A_sig = 0.7496·4σ（半正态理论；实测 0.7457）固有 −25 %
+         ② 孔径抑制：σ_meas/σ_true = k_ap < 1，域越小越严重
+       发往 /wave/params_hs_apod = [Hs_apod_m, Hs_raw_m, k_ap, sigma_m, Lx_m, Ly_m]。
+       第 2.6 轮 63 格验证：空间 4σ −41.8 % → +1.2 %；SIG −57.2 % → +0.8 %。 -->
+  <arg name="hs_apod_enable"    default="false" />
+  <arg name="hs_apod_f_min"     default="0.01" />
+  <arg name="hs_apod_f_max"     default="2.0" />
+  <arg name="hs_apod_caliber"   default="0.7496" />
+  <!-- k_ap 稳定化：对**谱**做滚动平均后再算 k_ap（谱平均线性、方差 ∝1/N，
+       比"先算 k_ap 再 EMA"方差更小且只需 N 帧即收敛）。
+       spec_avg_n：滚动平均帧数；spec_min_fill：缓冲填满此帧数前不发布。
+       min_span_frac：探针序列跨度需达 zc_window_sec 的比例（谱收敛条件）。 -->
+  <arg name="hs_apod_spec_avg_n"    default="12" />
+  <arg name="hs_apod_spec_min_fill" default="6" />
+  <arg name="hs_apod_min_span_frac" default="0.9" />
+  <!-- ZC 零上跨 H1/3 口径修正：H1/3 = mean(top-1/3 trough-to-crest) 对本谱型
+       （有限条等能量谱线、非高斯）本征地偏低 ⇒ top-1/3 均值 / 4σ = c_int。
+       c_int **随海况单调上升**（Hs 越小 ⇒ 相对带宽越大 ⇒ 越偏离 Rayleigh）：
+         Hs=0.5→0.826  Hs=1.0→0.859  Hs=2.0→0.909  Hs=3.0→0.919  Hs=4.0→0.941
+       故默认按当前海况查表插值（组内 std 仅 0.013~0.025，Hs 是主要自变量）。
+       除法还原后发往 /wave/params_hs_zc_cal = [Hs_h13_cal, Hs_h13_raw, c_int,
+       Hs_4sigma_ts, n_waves]。第 2.6 轮 63 格：|误差| 中位 10.64 % → 2.5 %。
+       ★ 更彻底的做法是改用同序列 4σ 口径（/wave/params_hs_ts，|误差| 中位
+       1.69 %），该口径无需任何标定常数。换谱形后需重新标定 c_int 表。 -->
+  <arg name="zc_h13_cal_enable" default="false" />
+  <!-- > 0 且 ≤ 1 时用该常数覆盖查表（复现旧行为 / 换谱形标定用）；0 = 用查表 -->
+  <arg name="zc_h13_c_int"      default="0.0" />
+  <!-- 时域 SIG（本质解法，替代"单帧空间 SIG + 系数修正"）：
+       统计量由探针 η(t) 的 **时间序列** 给出（时间维完整 ⇒ 无孔径抑制），
+       口径用半正态**解析**常数换算（E[top-1/3|N(0,σ²)|]=1.4991σ ⇒ Hs=2.6682·A_sig），
+       既不需要 k_ap 反卷积、也不需要 c_int 标定表。
+       发往 /wave/params_hs_tdsig = [Hs_tdsig_m, A_sig_m, sigma_m, n_probes, span_sec, n_samples]。 -->
+  <arg name="hs_tdsig_enable"   default="true" />
+  <arg name="hs_tdsig_top_frac" default="0.33333333" />
+  <arg name="log_throttle_sec" default="10.0" />
+
+  <!-- 数据保存（默认开启）：
+    - save_pcd：保存旋转后点云为 PCD。
+    - pcd_path/save_period：PCD 保存路径与最小保存间隔（秒）。
+    - record_enable：开启记录器。
+    - record_save_csv / record_save_bag：分别保存 CSV 与 bag。
+    - record_csv_path / record_bag_path：输出文件路径。 -->
+  <arg name="save_pcd" default="false" />
+  <arg name="pcd_path" default="/tmp/livox_rotated.pcd" />
+  <arg name="save_period" default="1.0" />
+  <arg name="record_enable" default="true" />
+  <arg name="record_save_csv" default="true" />
+  <arg name="record_save_bag" default="true" />
+  <!-- 每次启动自动创建带时间戳的子目录，防止重启后 bag 分片序号归零覆盖旧数据
+       路径格式：<record_csv_path/record_bag_path 的父目录>/YYYY-MM-DD_HHMMSS/<文件名> -->
+  <arg name="record_session_subdir_enable" default="true" />
+  <!-- 旧 session 自动清理策略（两个条件同时满足才删除，0 表示不限）：
+       session_keep_count: 保留最新的 N 个 session（0=不限）
+       session_keep_days : 保留最近 D 天内的 session（0.0=不限）
+       建议：销售展示设置session_keep_days=7（保眆7天） -->
+  <arg name="record_session_keep_count" default="0" />
+  <arg name="record_session_keep_days" default="60.0" />
+  <arg name="record_csv_path" default="$(env HOME)/wave_data/wave_reconstruction_metrics.csv" />
+  <arg name="record_bag_path" default="$(env HOME)/wave_data/wave_reconstruction_lidar.bag" />
+  <arg name="record_cloud_topic" default="/livox/lidar_record_1hz" />
+  <arg name="record_cloud_hz" default="1.0" />
+  <arg name="record_bag_topic" default="$(arg record_cloud_topic)" />
+  <arg name="csv_sync_enable" default="true" />
+  <arg name="csv_sync_slop" default="0.5" />
+  <!-- FFT 类字段（dir_deg/fft_height_m/fft_period_s）单独的容忍窗：
+       dir/period/Hs 物理上变化缓慢（分钟级），允许保持上次有效值，CSV 不会因偶发跳过而频繁记 NaN。
+       2026-05 实验（README §14.2 EXP1）：8s 把 NaN 从 39.1% 降到 32.6%，hold 龄 1.22s 仍 < 0.2 倍周期。
+       建议 5~10s；过大将掩盖真实失效。 -->
+  <arg name="csv_sync_slop_fft" default="8.0" />
+  <!-- 图片名同步要求：默认false，udp_camera_bridge_enable=false时无图片名到达，
+       若设为true则会将image_name强制写为""而非"N/A" -->
+  <arg name="csv_sync_require_image" default="false" />
+  <arg name="csv_sync_require_model" default="false" />
+  <arg name="record_csv_flush_interval" default="0.2" />
+  <arg name="record_csv_flush_count" default="20" />
+  <arg name="publish_error" default="false" />
+  <arg name="publish_diagnostics" default="false" />
+  <arg name="publish_debug_stats" default="false" />
+  <arg name="publish_reconstructed_marker" default="false" />
+  <arg name="publish_reconstructed_cloud" default="false" />
+  <arg name="publish_source_best_cloud" default="false" />
+  <arg name="publish_model_params" default="false" />
+  <arg name="publish_wave_model" default="false" />
+  <arg name="publish_wave_model_cloud" default="false" />
+  <arg name="rot_sync_queue_size" default="20" />
+  <arg name="prefilter_enable" default="true" />
+  <arg name="prefilter_z_low_pct" default="0.0" />
+  <arg name="prefilter_z_high_pct" default="99.5" />
+  <arg name="prefilter_mad_enable" default="true" />
+  <arg name="prefilter_mad_k" default="3.0" />
+  <arg name="prefilter_fallback_enable" default="true" />
+  <!-- 潮位锚定绝对上界：z > tide + margin 的点在分位裁剪前剔除 -->
+  <arg name="prefilter_tide_anchor_enable" default="true" />
+  <arg name="prefilter_tide_anchor_margin_m" default="3.0" />
+  <!-- MAD 前绝对残差硬截断：|residual|>3m 的点先剔除再重估 MAD，防止大浪阈值被拉宽 -->
+  <arg name="prefilter_mad_abs_clip_m" default="3.0" />
+  <arg name="prefilter_dirty_enable" default="true" />
+  <arg name="prefilter_dirty_tail_mad_k" default="3.5" />
+  <arg name="prefilter_dirty_grid_size_m" default="0.75" />
+  <arg name="prefilter_dirty_tail_ratio_score_min" default="0.003" />
+  <arg name="prefilter_dirty_tail_ratio_score_max" default="0.015" />
+  <arg name="prefilter_dirty_connected_ratio_score_min" default="0.25" />
+  <arg name="prefilter_dirty_connected_ratio_score_max" default="0.55" />
+  <arg name="prefilter_dirty_persistence_score_min" default="0.20" />
+  <arg name="prefilter_dirty_persistence_score_max" default="0.60" />
+  <arg name="prefilter_dirty_filter_score_threshold" default="0.35" />
+  <arg name="prefilter_dirty_mad_score_threshold" default="0.65" />
+  <arg name="prefilter_dirty_history_size" default="2" />
+  <arg name="zc_window_sec" default="300.0" />
+  <!-- 发布门限（2026-10-19）：稀疏 9m 域（1 点/m²，16×16 网格 fill≈0.25、
+       mean≈1.16）下旧默认(0.5/3.0/30)会拒掉 ~2/3 帧，导致 SIG/ZC/探针序列/
+       梯度浪向实际只有 ~1Hz（grad_dir n_frames 恒 300 的根因）。门限为下限，
+       放宽对高密度配置无副作用 -->
+  <!-- R3.4：发布门全部降至 1（4 点/帧点饥饿极限；used=4<软门10 会 return 跳过
+       全部下游（ZC/谱/浪向/潮位），是 R3.4 全静默的总闸。原 0.15/0.8/30、软 0.08/0.4/10 -->
+  <arg name="publish_min_fill" default="0.0" />
+  <arg name="publish_min_mean" default="0.0" />
+  <arg name="publish_min_used" default="1" />
+  <arg name="publish_soft_fill" default="0.0" />
+  <arg name="publish_soft_mean" default="0.0" />
+  <arg name="publish_soft_used" default="1" />
+  <!-- 梯度浪向：原始点云模式（逐点邻域拟合，绕开插值网格）与邻域半径 -->
+  <arg name="grad_dir_use_raw" default="true" />
+  <arg name="grad_dir_nb_radius" default="1.5" />
+  <!-- ZC 周期搜索频带：2.5~20s 对应海浪主频范围；rFFT 物理硬门与此一致 -->
+  <arg name="zc_min_period" default="2.5" />
+  <arg name="zc_max_period" default="20.0" />
+  <!-- ZC 探针半径与最小点数：半径扩大至 3/6m 以适配稀疏点云；min_points 降至 2 -->
+  <arg name="zc_probe_min_points" default="2" />
+  <!-- 探针阵列：3×3 不重叠（9m 域每盒 3×3m，方形盒半边长 1.5m 恰好铺满） -->
+  <arg name="zc_probe_radii" default="1.5" />
+  <arg name="zc_probe_grid_nx" default="3" />
+  <arg name="zc_probe_grid_ny" default="3" />
+  <!-- 探针分区方式：grid=1.5m 半径圆盒（R2.10 口径默认）；kdtree=R3.1 矩形盒等count
+       切分，因时域基线 −23% 嫌疑已停用，代码保留供 A-B -->
+  <arg name="zc_probe_partition" default="grid" />
+  <!-- 探针自适应半径：点云稀疏时根据点密度自动计算兜底半径，追加到备选列表 -->
+  <arg name="zc_probe_adaptive_enable" default="true" />
+  <!-- ZC 探针中心坐标（字符串格式 "x1,y1;x2,y2;..."，空则自动定位到点云中值）
+       ★ 船艏LiDAR安装场景强烈建议手动指定近端（10~40m）探针，避免远端姿态残差放大波高。
+       示例（x=30~40m近端密集区）：zc_probe_centers="30.0,0.0;35.0,0.0;40.0,0.0" -->
+  <arg name="zc_probe_centers" default="" />
+  <!-- FFT 主峰搜索：下界放宽至 0.005（允许 ~30s 长波）；能量质心加权减轻稀疏噪声 -->
+  <arg name="peak_min_k_ratio" default="0.005" />
+  <arg name="peak_use_weighted" default="true" />
+  <arg name="peak_energy_ratio" default="0.6" />
+  <arg name="zc_h_upper_env_enable" default="true" />
+  <arg name="zc_h_upper_env_hm0_thresh" default="1.0" />
+  <arg name="zc_h_upper_env_hm0_severe_thresh" default="1.45" />
+  <arg name="zc_h_upper_env_top_ratio" default="0.6" />
+  <arg name="zc_h_upper_env_blend_high" default="0.55" />
+  <arg name="zc_h_upper_env_blend_severe" default="0.85" />
+  <!-- false：跳过逐探针 FFT（Hm0_spec/Tp_spec），只保留时域 H1/3、Tp_zc、Tm，
+       Hm0 由集合谱提供；省 144 次 FFT（约 ZC 的 1/4），代价是失去逐探针谱诊断 -->
+  <arg name="zc_probe_spec_enable" default="false" />
+  <!-- ZC Hm0 输出：与集合谱 Hm0 冗余（= 集合谱 Hm0 × 高海况包络比），默认关闭；
+       关闭时 params_zc[2] 置 NaN；集合谱本身仍计算（包络门限 + probe_grid 来源） -->
+  <arg name="zc_hm0_enable" default="false" />
+  <!-- 时间序列法 Hs = 4σ：σ 为探针 η(t) 的逐探针时间标准差中值（物理上无条件 = √m0，
+       不受主波长 vs 视场尺度约束），发往 /wave/params_hs_ts = [Hs_4sigma_ts_m, sigma_ts_m, n_probes, span_sec]。
+       zc_hs_ts_detrend=true 时先做线性去趋势，抑制窗口内水位漂移对 σ 的放大。 -->
+  <arg name="zc_hs_ts_enable"       default="true" />
+  <arg name="zc_hs_ts_min_span_sec" default="60.0" />
+  <arg name="zc_hs_ts_detrend"      default="false" />
+  <!-- 双峰谱两个谱峰周期分别提取（分带取峰），发往
+       /wave/params_tp_dual = [Tp_wind_s, Tp_swell_s, split_period_s, valley_ratio, n_peaks, auto_split]。
+       双峰谱下 argmax 只给一个 Tp（通常落到更高的涌浪峰），风浪峰会丢失，故分带取峰：
+       tp_dual_split_period > 0 时按该周期硬分带；= 0 时取两主峰间最深谷底自动分带。
+       tp_dual_min/max_period = 0 时沿用 zc_min/zc_max_period。 -->
+  <arg name="tp_dual_enable"       default="true" />
+  <arg name="tp_dual_min_period"   default="0.0" />
+  <arg name="tp_dual_max_period"   default="0.0" />
+  <arg name="tp_dual_split_period" default="0.0" />
+  <arg name="stage_b_demean_enable" default="true" />
+  <arg name="stage_b_detrend_enable" default="false" />
+  <arg name="publish_stage_b_input" default="true" />
+  <arg name="stage_b_input_topic" default="/livox/lidar_stage_b_input" />
+  <arg name="publish_stage_b_sigzc" default="true" />
+  <!-- 方法三：半径离群点剔除（ROR）——空中孤立噪点邻居少，水面点密集；在 MAD 之后执行 -->
+  <arg name="ror_enable" default="true" />
+  <arg name="ror_radius_m" default="1.5" />
+  <arg name="ror_min_neighbors" default="3" />
+  <arg name="ror_temporal_tide_protect_m" default="0.5" />
+  <!-- 方法四：帧间时序一致性——点出现帧数少于 min_frame_count 则视为瞬时噪点；延迟 window_frames 帧 -->
+  <arg name="temporal_enable" default="true" />
+  <arg name="temporal_window_frames" default="3" />
+  <arg name="temporal_min_frame_count" default="2" />
+  <arg name="temporal_voxel_size_m" default="0.4" />
+  <!-- 方法五：统计离群点剔除（SOR）——k-NN 均值距离异常大的孤立点 = 噪点；比 ROR 适配远近密度差异 -->
+  <arg name="sor_enable" default="true" />
+  <arg name="sor_k_neighbors" default="10" />   <!-- k 近邻数，典型 8~15 -->
+  <arg name="sor_std_ratio"   default="1.5" />   <!-- >mean+ratio*std 视为噪点，越小越激进 -->
+  <!-- 方法六：最小聚类尺寸过滤（MCF）——真实波浪形成大连通簇；孤立小簇（单点/雨滴/海鸥）直接删除 -->
+  <arg name="mcf_enable" default="true" />
+  <arg name="mcf_cluster_radius_m" default="1.5" />  <!-- 连通判断半径（m），建议与 ror_radius_m 一致 -->
+  <arg name="mcf_min_cluster_size" default="5" />    <!-- 最小保留簇点数，< 此值的簇视为噪点 -->
+
+  <!-- 固定线性去趋势：
+    - fixed_linear_detrend_enable：移除早期帧中的静态平面/倾斜趋势。
+    - fixed_linear_detrend_init_frames：用于估计基线趋势的启动帧数。
+    - fixed_linear_detrend_min_points：进行稳健趋势估计所需的最小点数。 -->
+  <!-- 自适应栅格：adaptive_min_fill 降至 0.12，避免 fill=0.25~0.34 时频繁触发分辨率减半(8m→16m) -->
+  <arg name="adaptive_min_fill" default="0.12" />
+  <arg name="fft_worker_enable" default="true" />
+  <arg name="fft_worker_queue_size" default="1" />
+  <arg name="compute_worker_threads" default="1" />
+  <arg name="io_queue_size" default="2" />
+  <arg name="csv_batch_flush_sec" default="0.2" />
+  <arg name="csv_batch_size" default="20" />
+
+  <!-- Foxglove Bridge（可选远程监视）：
+    - foxglove_enable：是否启动 foxglove_bridge（默认关闭；true 时启动 nodelet + bridge）。
+    - foxglove_port/foxglove_address：WebSocket 监听端口与地址。
+    - topic_whitelist：转发话题白名单（默认含全部 wave/* 及 lidar_rotated/xfiltered）。
+    - client_topic_whitelist：允许 Foxglove Studio 发布的话题（消除导航话题 ERROR 日志）。
+    - max_update_ms：最大刷新间隔（ms），卫星/慢网时建议 500。
+    - send_buffer_limit：发送缓冲上限（字节）。 -->
+  <arg name="foxglove_enable"          default="true" />
+  <arg name="foxglove_port"            default="8765" />
+  <arg name="foxglove_address"         default="0.0.0.0" />
+  <arg name="topic_whitelist"
+       default="['/wave/params_udp','/wave/params','/wave/params_sig','/wave/params_hs_std','/wave/params_hs_ts','/wave/params_hs_apod','/wave/params_hs_zc_cal','/wave/params_hs_tdsig','/wave/params_tp_dual','/wave/params_zc','/wave/params_sig_local','/wave/grid_stats','/wave/debug_stats','/wave/diagnostics','/wave/reconstruction_timing','/wave/zc_probe_diagnostics','/wave/sig_local_band_diagnostics','/wave/reconstruction_error','/wave/probe_dir','/wave/grad_dir','/wave/probe_grid_params','/wave/probe_grid_spectrum','/wave/probe_grid_spec_psd','/wave/spectrum_image','/wave/summary_gen','/wave/summary_gen_h13','/wave/params_gen','/wave/params_error','/wave/params_error_stats','/livox/lidar_rotated','/livox/lidar_xfiltered','/rosout']" />
+  <arg name="client_topic_whitelist"
+       default="['/move_base_simple/goal','/clicked_point','/initialpose']" />
+  <arg name="max_update_ms"            default="500" />
+  <arg name="send_buffer_limit"        default="5000000" />
+
+  <!-- UDP->ROS 桥接节点：
+    接收 UDP 文本并发布到 image_name_topic（默认 /wave/image_name）。 -->
+  <node if="$(arg udp_camera_bridge_enable)" pkg="chapter10_tutorials" type="udp_camera.py" name="udp_camera_bridge" output="screen">
+    <param name="udp_ip" value="$(arg udp_camera_ip)" />
+    <param name="udp_port" value="$(arg udp_camera_port)" />
+    <param name="buffer_size" value="$(arg udp_camera_buffer_size)" />
+    <param name="image_name_topic" value="$(arg image_name_topic)" />
+  </node>
+
+  <!-- 重建节点：
+    订阅点云并发布重建/估计相关话题的核心处理节点。 -->
+  <node pkg="chapter10_tutorials" type="wave_reconstruction.py" name="livox_wave_processor" output="screen">
+    <!-- 旋转相关运行参数 -->
+    <param name="rot_compensate_enable" value="$(arg rot_compensate_enable)" />
+    <param name="rot_sync_enable" value="$(arg rot_sync_enable)" />
+    <param name="rot_sync_slop" value="$(arg rot_sync_slop)" />
+    <param name="rot_topic" value="$(arg rot_topic)" />
+    <param name="rot_msg_type" value="$(arg rot_msg_type)" />
+    <param name="imu_zero_enable" value="$(arg imu_zero_enable)" />
+    <param name="imu_zero_init_samples" value="$(arg imu_zero_init_samples)" />
+    <param name="imu_zero_from_imu_only" value="$(arg imu_zero_from_imu_only)" />
+    <param name="bow_heave_enable" value="$(arg bow_heave_enable)" />
+    <param name="bow_distance_m" value="$(arg bow_distance_m)" />
+    <param name="imu_heave_enable" value="$(arg imu_heave_enable)" />
+    <param name="imu_heave_window_sec" value="$(arg imu_heave_window_sec)" />
+    <param name="imu_heave_highpass_hz" value="$(arg imu_heave_highpass_hz)" />
+    <param name="imu_lever_arm_x_m" value="$(arg imu_lever_arm_x_m)" />
+    <param name="imu_lever_arm_y_m" value="$(arg imu_lever_arm_y_m)" />
+    <param name="imu_lever_arm_z_m" value="$(arg imu_lever_arm_z_m)" />
+    <param name="image_sync_enable" value="$(arg image_sync_enable)" />
+    <param name="image_name_topic" value="$(arg image_name_topic)" />
+    <param name="rotation_deg" value="$(arg rotation_deg)" />
+
+    <!-- 空间裁剪窗口 -->
+    <param name="x_min" value="$(arg x_min)" />
+    <param name="x_max" value="$(arg x_max)" />
+    <param name="y_min" value="$(arg y_min)" />
+    <param name="y_max" value="$(arg y_max)" />
+
+    <!-- 方法与分支开关 -->
+    <param name="reconstruction_method" value="$(arg reconstruction_method)" />
+    <param name="fit_only_mode" value="$(arg fit_only_mode)" />
+    <param name="sig_enable" value="$(arg sig_enable)" />
+    <param name="sig_local_enable" value="$(arg sig_local_enable)" />
+    <param name="sig_local_series_min_frames" value="$(arg sig_local_series_min_frames)" />
+    <param name="sig_local_front_band_correct_enable" value="$(arg sig_local_front_band_correct_enable)" />
+    <param name="sig_local_front_band_count" value="$(arg sig_local_front_band_count)" />
+    <param name="sig_local_front_band_recent_amp_min" value="$(arg sig_local_front_band_recent_amp_min)" />
+    <param name="sig_local_front_band_count_beta" value="$(arg sig_local_front_band_count_beta)" />
+    <param name="sig_local_front_band_count_gain_max" value="$(arg sig_local_front_band_count_gain_max)" />
+    <param name="sig_local_front_band_lift_alpha" value="$(arg sig_local_front_band_lift_alpha)" />
+    <param name="sig_local_band_x_min" value="$(arg sig_local_band_x_min)" />
+    <param name="sig_local_band_x_max" value="$(arg sig_local_band_x_max)" />
+    <param name="sig_local_expected_band_weights" value="$(arg sig_local_expected_band_weights)" />
+    <param name="sig_local_expected_band_template_time_sec" value="$(arg sig_local_expected_band_template_time_sec)" />
+    <param name="sig_local_expected_band_online_window_sec" value="$(arg sig_local_expected_band_online_window_sec)" />
+    <param name="sig_local_expected_band_online_freeze_window_sec" value="$(arg sig_local_expected_band_online_freeze_window_sec)" />
+    <param name="sig_local_expected_band_online_freeze_std_thresh" value="$(arg sig_local_expected_band_online_freeze_std_thresh)" />
+    <param name="sig_local_expected_band_online_freeze_drift_thresh" value="$(arg sig_local_expected_band_online_freeze_drift_thresh)" />
+    <param name="sig_local_expected_band_online_unfreeze_window_sec" value="$(arg sig_local_expected_band_online_unfreeze_window_sec)" />
+    <param name="sig_local_expected_band_online_unfreeze_drift_thresh" value="$(arg sig_local_expected_band_online_unfreeze_drift_thresh)" />
+    <param name="zc_enable" value="$(arg zc_enable)" />
+
+    <!-- UDP 发送参数 -->
+    <param name="udp_enable" value="$(arg udp_enable)" />
+    <param name="udp_target_ip" value="$(arg udp_target_ip)" />
+    <param name="udp_target_port" value="$(arg udp_target_port)" />
+    <param name="udp_send_period" value="$(arg udp_send_period)" />
+    <param name="udp_tp_smooth_window"  value="$(arg udp_tp_smooth_window)" />
+    <param name="udp_dir_smooth_window" value="$(arg udp_dir_smooth_window)" />
+    <param name="hs_max_m"                    value="$(arg hs_max_m)" />
+    <param name="hs_noise_fallback_m"         value="$(arg hs_noise_fallback_m)" />
+    <param name="hs_noise_suspect_m"          value="$(arg hs_noise_suspect_m)" />
+    <param name="hs_noise_suspect_min_points" value="$(arg hs_noise_suspect_min_points)" />
+    <param name="tide_min_points"  value="$(arg tide_min_points)" />
+    <param name="tide_max_z_std"   value="$(arg tide_max_z_std)" />
+    <!-- 标准差法有义波高 Hs = 4σ（复用 SIG 幅值窗口，另发 /wave/params_hs_std） -->
+    <param name="hs_std_enable"      value="$(arg hs_std_enable)" />
+    <param name="hs_std_clip_sigma"  value="$(arg hs_std_clip_sigma)" />
+    <!-- 孔径反卷积修正版（口径 4σ + 孔径还原），发往 /wave/params_hs_apod -->
+    <param name="hs_apod_enable"     value="$(arg hs_apod_enable)" />
+    <param name="hs_apod_f_min"      value="$(arg hs_apod_f_min)" />
+    <param name="hs_apod_f_max"      value="$(arg hs_apod_f_max)" />
+    <param name="hs_apod_caliber"    value="$(arg hs_apod_caliber)" />
+    <param name="hs_apod_spec_avg_n"    value="$(arg hs_apod_spec_avg_n)" />
+    <param name="hs_apod_spec_min_fill" value="$(arg hs_apod_spec_min_fill)" />
+    <param name="hs_apod_min_span_frac" value="$(arg hs_apod_min_span_frac)" />
+    <param name="zc_h13_cal_enable"  value="$(arg zc_h13_cal_enable)" />
+    <param name="zc_h13_c_int"       value="$(arg zc_h13_c_int)" />
+    <param name="hs_tdsig_enable"    value="$(arg hs_tdsig_enable)" />
+    <param name="hs_tdsig_top_frac"  value="$(arg hs_tdsig_top_frac)" />
+    <param name="log_throttle_sec" value="$(arg log_throttle_sec)" />
+
+    <!-- 保存参数（默认开启） -->
+    <param name="save_pcd" value="$(arg save_pcd)" />
+    <param name="pcd_path" value="$(arg pcd_path)" />
+    <param name="save_period" value="$(arg save_period)" />
+    <param name="record_enable" value="$(arg record_enable)" />
+    <param name="record_save_csv" value="$(arg record_save_csv)" />
+    <param name="record_save_bag" value="$(arg record_save_bag)" />
+    <param name="record_session_subdir_enable" value="$(arg record_session_subdir_enable)" />
+    <param name="record_session_keep_count" value="$(arg record_session_keep_count)" />
+    <param name="record_session_keep_days" value="$(arg record_session_keep_days)" />
+    <param name="record_csv_path" value="$(arg record_csv_path)" />
+    <param name="record_bag_path" value="$(arg record_bag_path)" />
+    <param name="record_cloud_topic" value="$(arg record_cloud_topic)" />
+    <param name="record_cloud_hz" value="$(arg record_cloud_hz)" />
+    <param name="record_bag_topic" value="$(arg record_bag_topic)" />
+    <param name="csv_sync_enable" value="$(arg csv_sync_enable)" />
+    <param name="csv_sync_slop" value="$(arg csv_sync_slop)" />
+    <param name="csv_sync_slop_fft" value="$(arg csv_sync_slop_fft)" />
+    <param name="csv_sync_require_image" value="$(arg csv_sync_require_image)" />
+    <param name="csv_sync_require_model" value="$(arg csv_sync_require_model)" />
+    <param name="record_csv_flush_interval" value="$(arg record_csv_flush_interval)" />
+    <param name="record_csv_flush_count" value="$(arg record_csv_flush_count)" />
+    <param name="publish_min_fill" value="$(arg publish_min_fill)" />
+    <param name="publish_min_mean" value="$(arg publish_min_mean)" />
+    <param name="publish_min_used" value="$(arg publish_min_used)" />
+    <param name="publish_soft_fill" value="$(arg publish_soft_fill)" />
+    <param name="publish_error" value="$(arg publish_error)" />
+    <param name="publish_diagnostics" value="$(arg publish_diagnostics)" />
+    <param name="publish_debug_stats" value="$(arg publish_debug_stats)" />
+    <param name="publish_reconstructed_marker" value="$(arg publish_reconstructed_marker)" />
+    <param name="publish_reconstructed_cloud" value="$(arg publish_reconstructed_cloud)" />
+    <param name="publish_source_best_cloud" value="$(arg publish_source_best_cloud)" />
+    <param name="publish_model_params" value="$(arg publish_model_params)" />
+    <param name="publish_wave_model" value="$(arg publish_wave_model)" />
+    <param name="publish_wave_model_cloud" value="$(arg publish_wave_model_cloud)" />
+    <param name="rot_sync_queue_size" value="$(arg rot_sync_queue_size)" />
+    <param name="prefilter_enable" value="$(arg prefilter_enable)" />
+    <param name="prefilter_z_low_pct" value="$(arg prefilter_z_low_pct)" />
+    <param name="prefilter_z_high_pct" value="$(arg prefilter_z_high_pct)" />
+    <param name="prefilter_mad_enable" value="$(arg prefilter_mad_enable)" />
+    <param name="prefilter_mad_k" value="$(arg prefilter_mad_k)" />
+    <param name="prefilter_fallback_enable" value="$(arg prefilter_fallback_enable)" />
+    <param name="prefilter_tide_anchor_enable" value="$(arg prefilter_tide_anchor_enable)" />
+    <param name="prefilter_tide_anchor_margin_m" value="$(arg prefilter_tide_anchor_margin_m)" />
+    <param name="prefilter_mad_abs_clip_m" value="$(arg prefilter_mad_abs_clip_m)" />
+    <param name="prefilter_dirty_enable" value="$(arg prefilter_dirty_enable)" />
+    <param name="prefilter_dirty_tail_mad_k" value="$(arg prefilter_dirty_tail_mad_k)" />
+    <param name="prefilter_dirty_grid_size_m" value="$(arg prefilter_dirty_grid_size_m)" />
+    <param name="prefilter_dirty_tail_ratio_score_min" value="$(arg prefilter_dirty_tail_ratio_score_min)" />
+    <param name="prefilter_dirty_tail_ratio_score_max" value="$(arg prefilter_dirty_tail_ratio_score_max)" />
+    <param name="prefilter_dirty_connected_ratio_score_min" value="$(arg prefilter_dirty_connected_ratio_score_min)" />
+    <param name="prefilter_dirty_connected_ratio_score_max" value="$(arg prefilter_dirty_connected_ratio_score_max)" />
+    <param name="prefilter_dirty_persistence_score_min" value="$(arg prefilter_dirty_persistence_score_min)" />
+    <param name="prefilter_dirty_persistence_score_max" value="$(arg prefilter_dirty_persistence_score_max)" />
+    <param name="prefilter_dirty_filter_score_threshold" value="$(arg prefilter_dirty_filter_score_threshold)" />
+    <param name="prefilter_dirty_mad_score_threshold" value="$(arg prefilter_dirty_mad_score_threshold)" />
+    <param name="prefilter_dirty_history_size" value="$(arg prefilter_dirty_history_size)" />
+    <param name="zc_window_sec" value="$(arg zc_window_sec)" />
+    <param name="publish_min_fill" value="$(arg publish_min_fill)" />
+    <param name="publish_min_mean" value="$(arg publish_min_mean)" />
+    <param name="publish_min_used" value="$(arg publish_min_used)" />
+    <param name="publish_soft_fill" value="$(arg publish_soft_fill)" />
+    <param name="publish_soft_mean" value="$(arg publish_soft_mean)" />
+    <param name="publish_soft_used" value="$(arg publish_soft_used)" />
+    <param name="grad_dir_use_raw" value="$(arg grad_dir_use_raw)" />
+    <param name="grad_dir_nb_radius" value="$(arg grad_dir_nb_radius)" />
+    <param name="zc_min_period" value="$(arg zc_min_period)" />
+    <param name="zc_max_period" value="$(arg zc_max_period)" />
+    <param name="tp_dual_enable" value="$(arg tp_dual_enable)" />
+    <param name="tp_dual_min_period" value="$(arg tp_dual_min_period)" />
+    <param name="tp_dual_max_period" value="$(arg tp_dual_max_period)" />
+    <param name="tp_dual_split_period" value="$(arg tp_dual_split_period)" />
+    <param name="zc_probe_min_points" value="$(arg zc_probe_min_points)" />
+    <param name="zc_probe_radii" value="$(arg zc_probe_radii)" type="string" />
+    <param name="zc_probe_grid_nx" value="$(arg zc_probe_grid_nx)" />
+    <param name="zc_probe_grid_ny" value="$(arg zc_probe_grid_ny)" />
+    <param name="zc_probe_partition" value="$(arg zc_probe_partition)" />
+    <param name="zc_probe_adaptive_enable" value="$(arg zc_probe_adaptive_enable)" />
+    <param name="zc_probe_centers" value="$(arg zc_probe_centers)" type="string" />
+    <param name="peak_min_k_ratio" value="$(arg peak_min_k_ratio)" />
+    <param name="peak_use_weighted" value="$(arg peak_use_weighted)" />
+    <param name="peak_energy_ratio" value="$(arg peak_energy_ratio)" />
+    <param name="zc_h_upper_env_enable" value="$(arg zc_h_upper_env_enable)" />
+    <param name="zc_h_upper_env_hm0_thresh" value="$(arg zc_h_upper_env_hm0_thresh)" />
+    <param name="zc_h_upper_env_hm0_severe_thresh" value="$(arg zc_h_upper_env_hm0_severe_thresh)" />
+    <param name="zc_h_upper_env_top_ratio" value="$(arg zc_h_upper_env_top_ratio)" />
+    <param name="zc_h_upper_env_blend_high" value="$(arg zc_h_upper_env_blend_high)" />
+    <param name="zc_h_upper_env_blend_severe" value="$(arg zc_h_upper_env_blend_severe)" />
+    <param name="zc_probe_spec_enable" value="$(arg zc_probe_spec_enable)" />
+    <param name="zc_hm0_enable" value="$(arg zc_hm0_enable)" />
+    <param name="zc_hs_ts_enable" value="$(arg zc_hs_ts_enable)" />
+    <param name="zc_hs_ts_min_span_sec" value="$(arg zc_hs_ts_min_span_sec)" />
+    <param name="zc_hs_ts_detrend" value="$(arg zc_hs_ts_detrend)" />
+    <param name="stage_b_demean_enable" value="$(arg stage_b_demean_enable)" />
+    <param name="stage_b_detrend_enable" value="$(arg stage_b_detrend_enable)" />
+    <param name="publish_stage_b_input" value="$(arg publish_stage_b_input)" />
+    <param name="stage_b_input_topic" value="$(arg stage_b_input_topic)" />
+    <param name="publish_stage_b_sigzc" value="$(arg publish_stage_b_sigzc)" />
+    <param name="ror_enable" value="$(arg ror_enable)" />
+    <param name="ror_radius_m" value="$(arg ror_radius_m)" />
+    <param name="ror_min_neighbors" value="$(arg ror_min_neighbors)" />
+    <param name="ror_temporal_tide_protect_m" value="$(arg ror_temporal_tide_protect_m)" />
+    <param name="temporal_enable" value="$(arg temporal_enable)" />
+    <param name="temporal_window_frames" value="$(arg temporal_window_frames)" />
+    <param name="temporal_min_frame_count" value="$(arg temporal_min_frame_count)" />
+    <param name="temporal_voxel_size_m" value="$(arg temporal_voxel_size_m)" />
+    <param name="sor_enable"       value="$(arg sor_enable)" />
+    <param name="sor_k_neighbors"  value="$(arg sor_k_neighbors)" />
+    <param name="sor_std_ratio"    value="$(arg sor_std_ratio)" />
+    <param name="mcf_enable"             value="$(arg mcf_enable)" />
+    <param name="mcf_cluster_radius_m"   value="$(arg mcf_cluster_radius_m)" />
+    <param name="mcf_min_cluster_size"   value="$(arg mcf_min_cluster_size)" />
+
+    <!-- 去趋势控制参数 -->
+    <param name="adaptive_min_fill" value="$(arg adaptive_min_fill)" />
+    <param name="fft_worker_enable" value="$(arg fft_worker_enable)" />
+    <param name="fft_worker_queue_size" value="$(arg fft_worker_queue_size)" />
+    <param name="compute_worker_threads" value="$(arg compute_worker_threads)" />
+    <param name="io_queue_size" value="$(arg io_queue_size)" />
+    <param name="csv_batch_flush_sec" value="$(arg csv_batch_flush_sec)" />
+    <param name="csv_batch_size" value="$(arg csv_batch_size)" />
+  </node>
+
+  <!-- 可选 Foxglove Bridge：供 Foxglove Studio 远程连接，连接方式选 Foxglove WebSocket。 -->
+  <group if="$(arg foxglove_enable)">
+    <node pkg="nodelet" type="nodelet" name="foxglove_nodelet_manager" args="manager">
+      <param name="num_worker_threads" type="int" value="2" />
+    </node>
+    <node pkg="nodelet" type="nodelet" name="foxglove_bridge"
+          args="load foxglove_bridge/foxglove_bridge_nodelet foxglove_nodelet_manager"
+          output="screen">
+      <param name="port"              type="int"    value="$(arg foxglove_port)" />
+      <param name="address"           type="string" value="$(arg foxglove_address)" />
+      <param name="tls"               type="bool"   value="false" />
+      <param name="max_update_ms"     type="int"    value="$(arg max_update_ms)" />
+      <param name="send_buffer_limit" type="int"    value="$(arg send_buffer_limit)" />
+      <rosparam param="topic_whitelist"        subst_value="True">$(arg topic_whitelist)</rosparam>
+      <rosparam param="client_topic_whitelist" subst_value="True">$(arg client_topic_whitelist)</rosparam>
+      <rosparam param="capabilities" subst_value="True">
+        [clientPublish,parameters,parametersSubscribe,services,connectionGraph]
+      </rosparam>
+    </node>
+  </group>
+
+  <!-- 可选 RViz：用于仅重建端调试。
+    默认关闭，避免与生成端 launch 重复启动 RViz。 -->
+  <node if="$(arg rviz_enable)" pkg="rviz" type="rviz" name="wave_reconstruction_rviz"
+        args="-d $(arg rviz_config)" output="screen" />
+</launch>

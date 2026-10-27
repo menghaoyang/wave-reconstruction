@@ -1,0 +1,136 @@
+<launch>
+  <!-- ================================================================ -->
+  <!-- wave_gen_for_c.launch                                            -->
+  <!-- A 机（生成端）为 C 机（重建端）专用的独立生成器实例                  -->
+  <!--                                                                  -->
+  <!-- 与 A→B 的实例完全独立：                                           -->
+  <!--   - 独立目录（本文件所在目录）                                     -->
+  <!--   - 独立 ROS master（用 ROS_MASTER_URI 指定，避免节点名冲突）      -->
+  <!--   - 独立 UDP 目标（C 机 192.168.2.150 的 5000/5001）              -->
+  <!--   - 独立采样几何与海况（由命令行 arg 覆盖）                        -->
+  <!--                                                                  -->
+  <!-- 谱型：Ochi-Hubble 双峰，λ1=1.5（风浪）/ λ2=3.0（涌浪），           -->
+  <!--        Tp2/Tp1=2.0，次峰能量占比 0.35，N=10 等能量离散。          -->
+  <!--        与第 2.6 轮 C 机本地生成器参数一致，保证可对比。            -->
+  <!--                                                                  -->
+  <!-- 关键取舍：                                                        -->
+  <!--   rot_enable=false —— 本程序不经 UDP 传姿态角，若开旋转则 C 机收到 -->
+  <!--     已旋转点云却无法补偿，会引入系统性倾角误差。故关闭。           -->
+  <!--   sampling_mode=uniform + resample_each_frame —— 保证拟合域内点    -->
+  <!--     密度均匀（mixture 会在中心加密，使域内密度非均匀）。           -->
+  <!--                                                                  -->
+  <!-- 用法（在 A 机上）：                                                -->
+  <!--   ROS_MASTER_URI=http://localhost:11399 roslaunch \               -->
+  <!--     ~/wave_gen_for_c/wave_gen_for_c.launch \                      -->
+  <!--     hs:=2.0 dir_deg:=45 S:=20 n_points:=2500                      -->
+  <!-- ================================================================ -->
+
+  <!-- UDP 目标（C 机） -->
+  <arg name="udp_target_ip"   default="192.168.2.150" />
+  <arg name="udp_target_port" default="5000" />
+  <arg name="udp_params_port" default="5001" />
+
+  <!-- 海况 -->
+  <arg name="hs"      default="2.0" />
+  <arg name="dir_deg" default="45.0" />
+  <!-- 段级浪向（逗号分隔，与 sea_state_schedule 等长；空=全程 dir_deg） -->
+  <arg name="sea_state_dir_list"  default="" />
+  <!-- 连续海况调度（空 = 单海况模式） -->
+  <arg name="sea_state_schedule"  default="" />
+  <arg name="sea_state_duration"  default="2000" />
+  <arg name="transition_duration" default="10" />
+
+  <!-- 采样几何：方域 S×S，中心在原点 ⇒ x_offset = -S/2 -->
+  <arg name="S"        default="20.0" />
+  <arg name="n_points" default="2500" />
+  <arg name="rate"     default="10.0" />
+  <arg name="x_offset" default="-10.0" />
+
+  <!-- 谱参数（与第 2.6 轮一致） -->
+  <arg name="ochi_lambda1"   default="1.5" />
+  <arg name="ochi_lambda2"   default="3.0" />
+  <arg name="ochi_frac2"     default="0.35" />
+  <arg name="ochi_tp_ratio"  default="2.0" />
+  <arg name="n_components"   default="10" />
+  <arg name="phase_seed"     default="42" />
+  <arg name="sample_seed"    default="42" />
+
+  <!-- 空白注入（R2.8/R2.9）：默认全关。g1=随机洞 / g2=游走洞 / g3=双洞，由编排按格传参 -->
+  <arg name="zero_density_holes_enable"     default="false" />
+  <arg name="zero_density_hole_count_range" default="[1, 4]" />
+  <arg name="zero_density_hole_radius_range" default="[3.0, 8.0]" />
+  <arg name="zero_density_hole_refresh_hz" default="0.0" />
+  <arg name="wander_hole_enable"            default="false" />
+  <arg name="wander_hole_radius"            default="1.5" />
+  <arg name="wander_hole_step_m"            default="0.0" />
+
+  <node pkg="chapter10_tutorials" type="wave_irregular_publisher.py"
+        name="wave_irregular_publisher" output="screen">
+    <!-- UDP 输出 -->
+    <param name="udp_enable"      value="true" />
+    <param name="udp_target_ip"   value="$(arg udp_target_ip)" />
+    <param name="udp_target_port" value="$(arg udp_target_port)" />
+    <param name="udp_params_port" value="$(arg udp_params_port)" />
+
+    <!-- 谱型分派：仅 Ochi 打开（ISSC/JONSWAP 关闭） -->
+    <param name="issc_enable"      value="false" />
+    <param name="issc_hs"          value="$(arg hs)" />
+    <param name="issc_dir_deg"     value="$(arg dir_deg)" />
+    <param name="issc_n_components" value="$(arg n_components)" />
+    <param name="issc_phase_seed"  value="$(arg phase_seed)" />
+    <param name="issc_bimodal_enable" value="false" />
+    <param name="jonswap_enable"      value="false" />
+    <param name="jonswap_bimodal_enable" value="false" />
+
+    <!-- Ochi-Hubble 双峰 -->
+    <param name="ochi_hubble_enable"           value="true" />
+    <param name="ochi_hubble_lambda1"          value="$(arg ochi_lambda1)" />
+    <param name="ochi_hubble_lambda2"          value="$(arg ochi_lambda2)" />
+    <param name="ochi_hubble_bimodal_enable"   value="true" />
+    <param name="ochi_hubble_bimodal_frac"     value="$(arg ochi_frac2)" />
+    <param name="ochi_hubble_bimodal_tp_ratio" value="$(arg ochi_tp_ratio)" />
+    <param name="ochi_hubble_equal_energy"     value="true" />
+    <!-- 频带：下限须覆盖更低的涌浪峰（ω_p2 = ω_p1/2）⇒ 0.5 足够；
+         上限 3.0 覆盖高频尾 -->
+    <param name="ochi_hubble_omega_min_factor" value="0.5" />
+    <param name="ochi_hubble_omega_max_factor" value="3.0" />
+
+    <!-- 海况调度 -->
+    <param name="sea_state_schedule"  value="$(arg sea_state_schedule)" />
+    <param name="sea_state_dir_list"  value="$(arg sea_state_dir_list)" />
+    <param name="sea_state_duration"  value="$(arg sea_state_duration)" />
+    <param name="transition_duration" value="$(arg transition_duration)" />
+
+    <!-- 采样：方域 S×S 居中，均匀随机、逐帧重采样 -->
+    <param name="n_points" value="$(arg n_points)" />
+    <param name="rate"     value="$(arg rate)" />
+    <param name="length_x" value="$(arg S)" />
+    <param name="x_offset" value="$(arg x_offset)" />
+    <param name="width_y"  value="$(arg S)" />
+    <param name="random_sampling"      value="true" />
+    <param name="resample_each_frame"  value="true" />
+    <param name="sampling_mode"        value="uniform" />
+    <param name="phase_random"         value="true" />
+    <param name="phase_seed"           value="$(arg phase_seed)" />
+    <param name="sample_seed"          value="$(arg sample_seed)" />
+    <param name="gaussian_truncate"    value="true" />
+    <param name="zero_density_holes_enable" value="$(arg zero_density_holes_enable)" />
+    <param name="zero_density_hole_count_range" value="$(arg zero_density_hole_count_range)" />
+    <param name="zero_density_hole_radius_range" value="$(arg zero_density_hole_radius_range)" />
+    <param name="zero_density_hole_refresh_hz" value="$(arg zero_density_hole_refresh_hz)" />
+    <param name="wander_hole_enable" value="$(arg wander_hole_enable)" />
+    <param name="wander_hole_radius" value="$(arg wander_hole_radius)" />
+    <param name="wander_hole_step_m" value="$(arg wander_hole_step_m)" />
+    <!-- 背波面全保留（不模拟 LiDAR 背波面稀疏） -->
+    <param name="backface_enable"  value="true" />
+    <param name="backface_density" value="1.0" />
+    <!-- 长峰波（与第 2.6 轮一致） -->
+    <param name="dir_spread_deg" value="0.0" />
+    <param name="dir_n_sub"      value="3" />
+    <!-- 关闭姿态旋转（UDP 不传姿态角，见文件头说明） -->
+    <param name="rot_enable" value="false" />
+
+    <param name="topic"    value="/livox/lidar" />
+    <param name="frame_id" value="livox_frame" />
+  </node>
+</launch>

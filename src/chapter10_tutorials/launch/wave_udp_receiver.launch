@@ -1,0 +1,50 @@
+<launch>
+  <!-- ============================================================ -->
+  <!-- wave_udp_receiver.launch                                      -->
+  <!-- C 机（重建端）侧 UDP 点云接收：把 A 机经网线发来的点云还原成 ROS 话题 -->
+  <!--                                                              -->
+  <!-- 链路：A 机 192.168.2.51 (eno1) 经网线 到 C 机 192.168.2.150 (enp1s0) -->
+  <!--                                                              -->
+  <!-- 单独用法（链路体检，不启动重建）：                              -->
+  <!--   roslaunch chapter10_tutorials wave_udp_receiver.launch       -->
+  <!--   rostopic hz /livox/lidar                                     -->
+  <!--   rostopic echo /wave/params_gen                               -->
+  <!--                                                              -->
+  <!-- 注意：本节点会占用 5000/5001 端口；与 A 机的 udp2_target_port / -->
+  <!--       udp2_params_port 必须一致。                              -->
+  <!-- ============================================================ -->
+
+  <arg name="cloud_port"  default="5000" />
+  <arg name="params_port" default="5001" />
+  <arg name="bind_ip"     default="0.0.0.0" />
+  <arg name="topic"       default="/livox/lidar" />
+  <arg name="frame_id"    default="livox_frame" />
+  <!-- 真值话题（须与生态约定一致，否则 logger/eval 取不到）：
+       /wave/summary_gen  = Float32 [Hs, Tp, Dir] 汇总
+       /wave/params_gen   = Float64 分量表（A 机原样透传） -->
+  <arg name="summary_topic"    default="/wave/summary_gen" />
+  <arg name="components_topic" default="/wave/params_gen" />
+  <!-- 分块帧凑齐超时（s）：超时未凑齐则整帧丢弃，绝不发半帧 -->
+  <arg name="gap_timeout" default="0.5" />
+  <arg name="stats_period" default="10.0" />
+  <!-- 时间戳来源：packet = 用 A 机包内 stamp（保留原始时间基准）；
+                 now    = 用本机到达时刻 -->
+  <arg name="publish_stamp_source" default="packet" />
+  <!-- 是否额外发布分量表（eval 绘图需要） -->
+  <arg name="publish_components" default="true" />
+
+  <node pkg="chapter10_tutorials" type="wave_pointcloud_udp_receiver.py"
+        name="wave_udp_receiver" output="screen">
+    <param name="cloud_port"  value="$(arg cloud_port)" />
+    <param name="params_port" value="$(arg params_port)" />
+    <param name="bind_ip"     value="$(arg bind_ip)" />
+    <param name="topic"       value="$(arg topic)" />
+    <param name="frame_id"    value="$(arg frame_id)" />
+    <param name="summary_topic"    value="$(arg summary_topic)" />
+    <param name="components_topic" value="$(arg components_topic)" />
+    <param name="gap_timeout" value="$(arg gap_timeout)" />
+    <param name="stats_period" value="$(arg stats_period)" />
+    <param name="publish_stamp_source" value="$(arg publish_stamp_source)" />
+    <param name="publish_components"   value="$(arg publish_components)" />
+  </node>
+</launch>

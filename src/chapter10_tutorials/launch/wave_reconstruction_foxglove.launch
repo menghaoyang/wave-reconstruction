@@ -1,0 +1,72 @@
+<launch>
+  <!--
+    wave_reconstruction_foxglove.launch（兼容入口）
+    ================================================
+    已合并至 wave_reconstruction.launch（foxglove_enable:=true）。
+    本文件保留以兼容已有脚本，新用法请直接使用：
+
+      roslaunch chapter10_tutorials wave_reconstruction.launch foxglove_enable:=true
+
+    船上远程监视一键启动：
+      roslaunch chapter10_tutorials wave_reconstruction_foxglove.launch
+
+    仅启动 bridge（wave 节点已在运行）：
+      roslaunch chapter10_tutorials wave_reconstruction.launch foxglove_enable:=true run_wave_node:=false
+      （wave_reconstruction.launch 暂无 run_wave_node 参数，请单独启动 bridge）
+  -->
+
+  <!-- ===== foxglove 参数（透传给主 launch） ===== -->
+  <arg name="foxglove_port"          default="8765" />
+  <arg name="foxglove_address"       default="0.0.0.0" />
+  <arg name="topic_whitelist"
+       default="['/wave/params_udp','/wave/params','/wave/params_sig','/wave/params_zc','/wave/params_sig_local','/wave/grid_stats','/wave/debug_stats','/wave/diagnostics','/wave/reconstruction_timing','/wave/zc_probe_diagnostics','/wave/sig_local_band_diagnostics','/wave/reconstruction_error','/livox/lidar_rotated','/livox/lidar_xfiltered','/rosout']" />
+  <arg name="client_topic_whitelist" default="['/move_base_simple/goal','/clicked_point','/initialpose']" />
+  <arg name="max_update_ms"          default="100" />
+  <arg name="send_buffer_limit"      default="5000000" />
+
+  <!-- ===== wave 常用参数（透传给主 launch，仅列出与主 launch 默认值不同的项） ===== -->
+  <arg name="rotation_deg"           default="15.0" />
+  <arg name="x_min"                  default="25.0" />
+  <arg name="x_max"                  default="200.0" />
+  <arg name="reconstruction_method"  default="fft" />
+  <arg name="sig_enable"             default="true" />
+  <arg name="zc_enable"              default="true" />
+  <arg name="sig_local_enable"       default="false" />
+  <arg name="udp_enable"             default="true" />
+  <arg name="udp_target_ip"          default="192.168.30.152" />
+  <arg name="udp_target_port"        default="1234" />
+  <arg name="udp_send_period"        default="1.0" />
+  <arg name="publish_diagnostics"    default="true" />
+  <arg name="publish_debug_stats"    default="true" />
+  <arg name="publish_error"          default="false" />
+  <arg name="record_save_bag"        default="true" />
+  <arg name="record_save_csv"        default="true" />
+
+  <!-- 透传给合并后的主 launch，foxglove_enable 强制为 true -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction.launch">
+    <arg name="foxglove_enable"         value="true" />
+    <arg name="foxglove_port"           value="$(arg foxglove_port)" />
+    <arg name="foxglove_address"        value="$(arg foxglove_address)" />
+    <arg name="topic_whitelist"         value="$(arg topic_whitelist)" />
+    <arg name="client_topic_whitelist"  value="$(arg client_topic_whitelist)" />
+    <arg name="max_update_ms"           value="$(arg max_update_ms)" />
+    <arg name="send_buffer_limit"       value="$(arg send_buffer_limit)" />
+    <arg name="rotation_deg"            value="$(arg rotation_deg)" />
+    <arg name="x_min"                   value="$(arg x_min)" />
+    <arg name="x_max"                   value="$(arg x_max)" />
+    <arg name="reconstruction_method"   value="$(arg reconstruction_method)" />
+    <arg name="sig_enable"              value="$(arg sig_enable)" />
+    <arg name="zc_enable"               value="$(arg zc_enable)" />
+    <arg name="sig_local_enable"        value="$(arg sig_local_enable)" />
+    <arg name="udp_enable"              value="$(arg udp_enable)" />
+    <arg name="udp_target_ip"           value="$(arg udp_target_ip)" />
+    <arg name="udp_target_port"         value="$(arg udp_target_port)" />
+    <arg name="udp_send_period"         value="$(arg udp_send_period)" />
+    <arg name="publish_diagnostics"     value="$(arg publish_diagnostics)" />
+    <arg name="publish_debug_stats"     value="$(arg publish_debug_stats)" />
+    <arg name="publish_error"           value="$(arg publish_error)" />
+    <arg name="record_save_bag"         value="$(arg record_save_bag)" />
+    <arg name="record_save_csv"         value="$(arg record_save_csv)" />
+  </include>
+
+</launch>

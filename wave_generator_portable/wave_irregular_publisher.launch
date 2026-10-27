@@ -1,0 +1,70 @@
+<launch>
+  <arg name="topic" default="/livox/lidar" />
+  <arg name="frame_id" default="livox_frame" />
+  <arg name="rate" default="10.0" />
+  <arg name="sea_state" default="mid" />
+  <arg name="use_rviz" default="true" />
+  <arg name="rviz_config" default="$(find chapter10_tutorials)/rviz/wave_stfit_compare_view.rviz" />
+
+  <node pkg="chapter10_tutorials" type="wave_irregular_publisher.py" name="wave_irregular_publisher" output="screen">
+    <param name="topic" value="$(arg topic)" />
+    <param name="frame_id" value="$(arg frame_id)" />
+    <param name="rate" value="$(arg rate)" />
+    <param name="phase_random" value="true" />
+
+    <!-- Space and sampling -->
+    <param name="length_x" value="300.0" />
+    <param name="width_y" value="30.0" />
+    <param name="dx" value="0.4" />
+    <param name="dy" value="0.4" />
+    <param name="random_sampling" value="true" />
+    <param name="sampling_mode" value="mixture" />
+    <param name="mixture_ratio" value="0.75" />
+    <param name="resample_each_frame" value="true" />
+    <!-- Enable explicit local zero-density patches in random sampling -->
+    <param name="zero_density_holes_enable" value="false" />
+    <rosparam param="zero_density_hole_count_range">[2, 6]</rosparam>
+    <rosparam param="zero_density_hole_radius_range">[4.0, 10.0]</rosparam>
+    <param name="zero_density_hole_seed" value="2026" />
+
+    <!-- Rotation disturbance -->
+    <param name="rot_enable" value="false" />
+    <param name="rot_each_frame" value="true" />
+    <rosparam param="rot_max_deg">[2.0, 2.0, 4.0]</rosparam>
+
+    <!-- ISSC \u6a21\u5f0f\u5173\u95ed\uff1a\u4fdd\u7559 sea_state \u5206\u91cf\u9009\u62e9\u884c\u4e3a -->
+    <param name="issc_enable" value="false" />
+
+    <!-- Single output topic with low default backface density -->
+    <param name="backface_enable" value="true" />
+    <param name="backface_density" value="0.01" />
+    <param name="backface_cos_threshold" value="0.0" />
+    <rosparam param="lidar_origin">[0.0, 0.0, 2.0]</rosparam>
+
+        <!-- Selectable irregular multi-component waves by sea_state.
+             Legacy: low | mid | high   (kept for regression tests)
+             New L2-L6 quantitative grid: lvl2 | lvl3a | lvl3b | lvl4a | lvl4b | lvl5a | lvl5b | lvl6a | lvl6b
+             - Legacy/Lvl2 sticky params: Hs≈0.47 m, Tp=5.5 s
+             - Lvl3a..Lvl6b: Tp = 5.1*sqrt(Hs); 5-component template scaled by (Hs/0.47, Tp/5.5).
+             - Wavelength lambda = g*T^2/(2*pi)
+             - Hs check (4*sqrt(m0)) within +/- 0.5% of target for all 9 cases.
+             - WARNING: lvl6b lambda_max ~ 301 m, sized for length_x=300 (only 1 wavelength fits).
+        -->
+    <rosparam subst_value="true" param="components">$(eval {
+        'low':   [[0.10,47.0,5.5,-6.0,0.0],[0.08,39.0,5.0,8.0,0.0],[0.07,30.0,4.4,3.0,0.0],[0.06,58.0,6.1,-12.0,0.0],[0.05,70.0,6.7,10.0,0.0]],
+        'mid':   [[0.18,100.0,8.0,18.0,0.0],[0.15,81.0,7.2,25.0,0.0],[0.13,125.0,9.0,12.0,0.0],[0.11,156.0,10.0,30.0,0.0],[0.10,64.0,6.4,5.0,0.0],[0.09,196.0,11.2,22.0,0.0]],
+        'high':  [[0.28,156.0,10.0,-28.0,0.0],[0.24,125.0,9.0,-35.0,0.0],[0.22,196.0,11.2,-20.0,0.0],[0.18,225.0,12.0,-40.0,0.0],[0.16,100.0,8.0,-15.0,0.0],[0.14,64.0,6.4,-5.0,0.0]],
+        'lvl2':  [[0.1000,47.230,5.500,-6.0,0.0],[0.0800,39.033,5.000,8.0,0.0],[0.0700,30.227,4.400,3.0,0.0],[0.0600,58.096,6.100,-12.0,0.0],[0.0500,70.087,6.700,10.0,0.0]],
+        'lvl3a': [[0.1064,20.305,3.606,-6.0,0.0],[0.0851,16.781,3.278,8.0,0.0],[0.0745,12.995,2.885,3.0,0.0],[0.0638,24.977,4.000,-12.0,0.0],[0.0532,30.132,4.393,10.0,0.0]],
+        'lvl3b': [[0.1862,35.533,4.771,-6.0,0.0],[0.1489,29.366,4.337,8.0,0.0],[0.1303,22.741,3.816,3.0,0.0],[0.1117,43.709,5.291,-12.0,0.0],[0.0931,52.730,5.811,10.0,0.0]],
+        'lvl4a': [[0.2660,50.762,5.702,-6.0,0.0],[0.2128,41.952,5.184,8.0,0.0],[0.1862,32.488,4.562,3.0,0.0],[0.1596,62.442,6.324,-12.0,0.0],[0.1330,75.329,6.946,10.0,0.0]],
+        'lvl4b': [[0.3989,76.143,6.983,-6.0,0.0],[0.3191,62.928,6.349,8.0,0.0],[0.2793,48.732,5.587,3.0,0.0],[0.2394,93.662,7.745,-12.0,0.0],[0.1995,112.994,8.507,10.0,0.0]],
+        'lvl5a': [[0.5319,101.524,8.064,-6.0,0.0],[0.4255,83.904,7.331,8.0,0.0],[0.3723,64.975,6.451,3.0,0.0],[0.3191,124.883,8.943,-12.0,0.0],[0.2660,150.659,9.823,10.0,0.0]],
+        'lvl5b': [[0.6915,131.981,9.194,-6.0,0.0],[0.5532,109.076,8.358,8.0,0.0],[0.4840,84.468,7.355,3.0,0.0],[0.4149,162.348,10.197,-12.0,0.0],[0.3457,195.856,11.200,10.0,0.0]],
+        'lvl6a': [[0.8511,162.439,10.200,-6.0,0.0],[0.6809,134.247,9.273,8.0,0.0],[0.5957,103.961,8.160,3.0,0.0],[0.5106,199.813,11.313,-12.0,0.0],[0.4255,241.054,12.425,10.0,0.0]],
+        'lvl6b': [[1.0638,203.048,11.404,-6.0,0.0],[0.8511,167.809,10.367,8.0,0.0],[0.7447,129.951,9.123,3.0,0.0],[0.6383,249.766,12.648,-12.0,0.0],[0.5319,301.317,13.892,10.0,0.0]],
+    }.get(arg('sea_state'), [[0.18,100.0,8.0,18.0,0.0],[0.15,81.0,7.2,25.0,0.0],[0.13,125.0,9.0,12.0,0.0],[0.11,156.0,10.0,30.0,0.0],[0.10,64.0,6.4,5.0,0.0],[0.09,196.0,11.2,22.0,0.0]]))</rosparam>
+  </node>
+
+  <node if="$(arg use_rviz)" pkg="rviz" type="rviz" name="rviz" args="-d $(arg rviz_config)" output="screen" />
+</launch>

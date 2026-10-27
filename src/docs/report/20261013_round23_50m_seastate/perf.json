@@ -1,0 +1,13 @@
+{
+ "frame_rate_low_hs": 2.5397174481504368,
+ "frame_rate_high_hs": 2.5450866064664424,
+ "frame_interval_ms_low": 393.7445878982544,
+ "frame_interval_ms_high": 392.91393756866455,
+ "analyze_ms_median": 11.189891815185547,
+ "total_ms_median": 11.19587230682373,
+ "n_frames": 14763,
+ "fill_ratio_median": 0.14691162109375,
+ "mean_count_median": 1.0854033827781677,
+ "used_points_median": 2558.0,
+ "total_points_median": 2665.0
+}

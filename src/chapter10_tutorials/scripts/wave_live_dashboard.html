@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>波面重构实时看板</title>
+<style>
+  :root { --bg:#11141a; --panel:#1a1f27; --line:#2b333f; --txt:#d6dde8; --dim:#8a94a6; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+         font:12px/1.4 "Noto Sans CJK SC","WenQuanYi Micro Hei",system-ui,sans-serif; }
+  #bar { display:flex; align-items:center; gap:14px; padding:6px 12px;
+         background:#0d1015; border-bottom:1px solid var(--line); }
+  #dot { width:9px; height:9px; border-radius:50%; background:#c0392b; }
+  #dot.ok { background:#27ae60; }
+  #grid { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:6px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:5px;
+           padding:5px 7px 2px; }
+  .panel h3 { margin:0 0 3px; font-size:12px; font-weight:600; color:#e8eef7; }
+  .panel .val { font-size:11px; color:var(--dim); margin-bottom:2px; height:15px;
+                white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  canvas { width:100%; display:block; }
+  .wide { grid-column:span 2; }
+  .tall { grid-row:span 2; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="dot"></span><span id="status">连接中…</span>
+  <span style="color:#8a94a6">ws://localhost:9090 · rosbridge</span>
+  <span id="rate" style="margin-left:auto;color:#8a94a6"></span>
+</div>
+<div id="grid">
+  <div class="panel wide tall">
+    <h3>波浪谱 S(f) — 探针集合谱</h3>
+    <div class="val" id="v-spec">—</div><canvas id="c-spec" height="230"></canvas>
+  </div>
+  <div class="panel tall">
+    <h3>波面点云（俯视高度图）</h3>
+    <div class="val" id="v-cloud">—</div><canvas id="c-cloud" height="230"></canvas>
+  </div>
+  <div class="panel">
+    <h3>波高</h3><div class="val" id="v-hs">—</div><canvas id="c-hs" height="120"></canvas>
+  </div>
+  <div class="panel">
+    <h3>波浪周期</h3><div class="val" id="v-tp">—</div><canvas id="c-tp" height="120"></canvas>
+  </div>
+  <div class="panel">
+    <h3>波向</h3><div class="val" id="v-dir">—</div><canvas id="c-dir" height="120"></canvas>
+  </div>
+  <div class="panel">
+    <h3>横摇 / 纵摇</h3><div class="val" id="v-rot">—</div><canvas id="c-rot" height="120"></canvas>
+  </div>
+  <div class="panel">
+    <h3>垂荡 / 潮位</h3><div class="val" id="v-vert">—</div><canvas id="c-vert" height="120"></canvas>
+  </div>
+  <div class="panel">
+    <h3>点云数量</h3><div class="val" id="v-cnt">—</div><canvas id="c-cnt" height="120"></canvas>
+  </div>
+</div>
+<script>
+'use strict';
+const ROSBRIDGE = 'ws://' + location.hostname + ':9090';
+const WIN = 300;                                   // 时间窗（秒）
+const CX0 = 1, CX1 = 50, CY = 25;                  // 波场范围（与生成端一致）
+
+const TOPICS = [
+  ['/wave/probe_grid_spectrum', 'std_msgs/Float32MultiArray'],
+  ['/wave/probe_grid_params',   'std_msgs/Float32MultiArray'],
+  ['/wave/params_zc',           'std_msgs/Float32MultiArray'],
+  ['/wave/params_sig',          'std_msgs/Float32MultiArray'],
+  ['/wave/probe_dir',           'std_msgs/Float32MultiArray'],
+  ['/wave/grad_dir',            'std_msgs/Float32MultiArray'],
+  ['/wave/rot_angles',          'std_msgs/Float32MultiArray'],
+  ['/wave/heave',               'std_msgs/Float32MultiArray'],
+  ['/wave/grid_stats',          'std_msgs/Float32MultiArray'],
+  ['/wave/summary_gen',         'std_msgs/Float32MultiArray'],
+  ['/livox/lidar',              'sensor_msgs/PointCloud2'],
+];
+
+// 每条曲线独立时间戳，避免不同话题向同一缓冲写占位值
+const BUF = {};                                     // BUF[key][i] = {t:[], v:[]}
+function pushOne(key, i, t, v) {
+  if (v === null || v === undefined) return;
+  const b = BUF[key] || (BUF[key] = {});
+  const s = b[i] || (b[i] = { t: [], v: [] });
+  s.t.push(t); s.v.push(v);
+  const cut = t - WIN;
+  let k = 0;
+  while (k < s.t.length && s.t[k] < cut) k++;
+  if (k) { s.t.splice(0, k); s.v.splice(0, k); }
+}
+let SPEC = null, CLOUD = null, lastMsg = 0, count = 0;
+const lastSeen = {};                                // 每话题最后收到时间（订阅看门狗）
+
+const b64ToBytes = (s) => {
+  const bin = atob(s), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+};
+const frags = {};
+
+let ws, retry = 0;
+function sub(topic, type) {
+  if (ws && ws.readyState === 1)
+    ws.send(JSON.stringify({ op: 'subscribe', topic, type, queue_length: 1, throttle_rate: 100 }));
+}
+function connect() {
+  ws = new WebSocket(ROSBRIDGE);
+  ws.onopen = () => {
+    retry = 0; status(true, '已连接');
+    for (const [topic, type] of TOPICS) sub(topic, type);
+  };
+  ws.onclose = () => { status(false, '断开，重连中…'); setTimeout(connect, Math.min(1000 * ++retry, 5000)); };
+  ws.onerror = () => status(false, '连接错误');
+  ws.onmessage = onMsg;
+}
+function status(ok, txt) {
+  document.getElementById('dot').className = ok ? 'ok' : '';
+  document.getElementById('status').textContent = txt;
+}
+
+function onMsg(ev) {
+  let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+  if (m.op === 'fragment') {
+    frags[m.id] = (frags[m.id] || '') + m.data;
+    if (m.num !== m.total - 1) return;
+    const raw = frags[m.id]; delete frags[m.id];
+    try { m = JSON.parse(raw); } catch (e) { return; }
+  }
+  if (m.op === 'status' && m.level === 'error') console.error('rosbridge:', m.msg);
+  if (m.op !== 'publish') return;
+  const g = m.msg, t = Date.now() / 1000;
+  lastMsg = t; count++;
+  lastSeen[m.topic] = Date.now();
+  const d = g.data;
+  switch (m.topic) {
+    case '/wave/probe_grid_spectrum': {
+      const dim = g.layout && g.layout.dim && g.layout.dim[0];
+      const n = dim && dim.size > 3 ? dim.size : (d.length >> 1);
+      if (n < 4 || d.length < 2 * n) return;
+      SPEC = { f: d.slice(0, n), s: d.slice(n, 2 * n) };
+      break;
+    }
+    case '/livox/lidar': {
+      const u8 = b64ToBytes(g.data), dv = new DataView(u8.buffer);
+      const step = g.point_step, n = g.width * g.height;
+      const x = new Float32Array(n), y = new Float32Array(n), z = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const o = i * step;
+        x[i] = dv.getFloat32(o, true);
+        y[i] = dv.getFloat32(o + 4, true);
+        z[i] = dv.getFloat32(o + 8, true);
+      }
+      CLOUD = { x, y, z, n };
+      break;
+    }
+    // 波高：0=集合谱Hm0  1=ZC H1/3  2=ZC Hm0  3=SIG Hs
+    case '/wave/probe_grid_params': pushOne('hs', 0, t, d[0]); pushOne('tp', 0, t, d[1]); break;
+    case '/wave/params_zc':        pushOne('hs', 1, t, d[0]); pushOne('hs', 2, t, d[2]);
+                                   pushOne('tp', 1, t, d[1]); pushOne('tp', 2, t, d[5]);
+                                   pushOne('zc', 0, t, d[4]); break;
+    case '/wave/params_sig':       pushOne('hs', 3, t, d[0]); pushOne('vert', 1, t, d[2]); break;
+    case '/wave/probe_dir':        pushOne('dir', 0, t, d[0]); break;
+    case '/wave/grad_dir':         pushOne('dir', 1, t, d[0]); break;
+    case '/wave/rot_angles':       pushOne('rot', 0, t, d[0]); pushOne('rot', 1, t, d[1]); break;
+    case '/wave/heave':            pushOne('vert', 0, t, d[0]); break;
+    case '/wave/grid_stats':       pushOne('cnt', 0, t, d[4]); pushOne('cnt', 1, t, d[5]); break;
+    case '/wave/summary_gen':      pushOne('truth', 0, t, d[0]); pushOne('truth', 1, t, d[1]);
+                                   pushOne('truth', 2, t, d[2]); break;
+  }
+}
+
+// ---------------- 绘图 ----------------
+function prep(id) {
+  const c = document.getElementById(id);
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth || 200, h = c.getAttribute('height') | 0;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = '#242c37'; g.lineWidth = 1;
+  g.beginPath();
+  for (let i = 1; i < 5; i++) { const y = Math.round(h * i / 5) + .5; g.moveTo(0, y); g.lineTo(w, y); }
+  g.stroke();
+  return { g, w, h };
+}
+function line(g, w, h, ts, vs, t1, lo, hi, color, lw) {
+  if (!ts.length || !(hi - lo > 1e-9)) return;
+  g.strokeStyle = color; g.lineWidth = lw || 1.3;
+  g.beginPath();
+  let pen = false;
+  for (let i = 0; i < ts.length; i++) {
+    const x = w - (t1 - ts[i]) / WIN * w;
+    if (x < -2) { pen = false; continue; }
+    const y = h - (vs[i] - lo) / (hi - lo) * h;
+    if (pen) g.lineTo(x, y); else { g.moveTo(x, y); pen = true; }
+  }
+  g.stroke();
+}
+const tail = (s) => (s && s.v.length ? s.v[s.v.length - 1] : null);
+const fmt = (v, d) => (v === null || v === undefined || !isFinite(v)) ? '—' : v.toFixed(d);
+
+const DEF = {
+  hs:   { c: 'c-hs',   v: 'v-hs',   d: 2, lo: 0, truth: 0, dyn: true,
+          s: [['集合谱 Hm0', '#f5774d', 1.7], ['ZC H1/3', '#4ecb71', 1.3], ['ZC Hm0', '#4e98e2', 1.3], ['SIG Hs', '#a175c7', 1.3]] },
+  tp:   { c: 'c-tp',   v: 'v-tp',   d: 2, truth: 1, dyn: true,
+          s: [['集合谱 Tp', '#f5774d', 1.7], ['ZC Tp', '#4e98e2', 1.3], ['ZC Tm', '#a175c7', 1.3]] },
+  dir:  { c: 'c-dir',  v: 'v-dir',  d: 1, lo: -10, hi: 200, truth: 2,
+          s: [['探针阵列', '#4e98e2', 1.7], ['梯度张量', '#9aa0a6', 1.2]] },
+  rot:  { c: 'c-rot',  v: 'v-rot',  d: 2, dyn: true,
+          s: [['横摇', '#f5774d', 1.4], ['纵摇', '#4e98e2', 1.4]] },
+  vert: { c: 'c-vert', v: 'v-vert', d: 2, dyn: true,
+          s: [['垂荡', '#4ecb71', 1.4], ['潮位', '#4e98e2', 1.4]] },
+  cnt:  { c: 'c-cnt',  v: 'v-cnt',  d: 0, lo: 0, dyn: true,
+          s: [['总点数', '#4e98e2', 1.4], ['网格有效', '#f5774d', 1.4]] },
+};
+
+function drawPanels(t1) {
+  for (const key in DEF) {
+    const d = DEF[key], p = prep(d.c), b = BUF[key];
+    let lo = d.lo !== undefined ? d.lo : 0, hi = d.hi !== undefined ? d.hi : 0;
+    if (d.dyn) {
+      let mn = Infinity, mx = -Infinity;
+      if (b) for (const i in b) for (const v of b[i].v) if (isFinite(v)) { if (v < mn) mn = v; if (v > mx) mx = v; }
+      if (isFinite(mn)) {
+        const pad = (mx - mn) * 0.15 || 0.5;
+        lo = d.lo !== undefined ? d.lo : mn - pad;
+        hi = d.hi !== undefined ? d.hi : mx + pad;
+      } else { lo = 0; hi = 1; }
+    }
+    const txt = [];
+    d.s.forEach((s, i) => {
+      const ser = b && b[i];
+      if (ser) line(p.g, p.w, p.h, ser.t, ser.v, t1, lo, hi, s[1], s[2]);
+      txt.push(s[0] + ' ' + fmt(ser ? tail(ser) : null, d.d));
+    });
+    if (d.truth !== undefined && BUF.truth && BUF.truth[d.truth])
+      txt.push('真值 ' + fmt(tail(BUF.truth[d.truth]), d.d));
+    document.getElementById(d.v).textContent = txt.join('　');
+  }
+}
+
+function drawSpectrum() {
+  const p = prep('c-spec');
+  if (!SPEC) { document.getElementById('v-spec').textContent = '等待数据…'; return; }
+  const f = SPEC.f, s = SPEC.s;
+  let n = 0; while (n < f.length && f[n] <= 0.6) n++;
+  if (n < 4) n = f.length;
+  let hi = 0, fp = 0;
+  for (let i = 0; i < n; i++) if (s[i] > hi) { hi = s[i]; fp = f[i]; }
+  const xmax = f[n - 1] || 1, ymax = hi * 1.15 || 1;
+  p.g.strokeStyle = '#4e98e2'; p.g.lineWidth = 1.9;
+  p.g.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = f[i] / xmax * p.w, y = p.h - s[i] / ymax * p.h;
+    i ? p.g.lineTo(x, y) : p.g.moveTo(x, y);
+  }
+  p.g.stroke();
+  p.g.fillStyle = '#5c6879'; p.g.font = '10px sans-serif';
+  for (let i = 0; i <= 5; i++) p.g.fillText((xmax * i / 5).toFixed(2), p.w * i / 5 + 1, p.h - 2);
+  document.getElementById('v-spec').textContent =
+    '峰频 ' + fp.toFixed(3) + ' Hz → Tp ' + (fp > 0 ? (1 / fp).toFixed(2) : '—') +
+    ' s　峰谱值 ' + hi.toExponential(2) + '　' + n + ' 点';
+}
+
+function drawCloud() {
+  const p = prep('c-cloud');
+  if (!CLOUD) { document.getElementById('v-cloud').textContent = '等待点云…'; return; }
+  const x = CLOUD.x, y = CLOUD.y, z = CLOUD.z, n = CLOUD.n;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) { if (z[i] < lo) lo = z[i]; if (z[i] > hi) hi = z[i]; }
+  const span = (hi - lo) || 1;
+  for (let i = 0; i < n; i++) {
+    if (x[i] < CX0 || x[i] > CX1 || Math.abs(y[i]) > CY) continue;
+    const px = (x[i] - CX0) / (CX1 - CX0) * p.w;
+    const py = p.h - (y[i] + CY) / (2 * CY) * p.h;
+    const u = (z[i] - lo) / span;
+    p.g.fillStyle = 'rgb(' + Math.round(30 + 225 * u) + ',' +
+      Math.round(90 + 120 * Math.sin(Math.PI * u)) + ',' + Math.round(255 - 225 * u) + ')';
+    p.g.fillRect(px, py, 3, 3);
+  }
+  document.getElementById('v-cloud').textContent =
+    n + ' 点　z∈[' + lo.toFixed(2) + ',' + hi.toFixed(2) + '] m　峰谷 ' + (hi - lo).toFixed(2) + ' m';
+}
+
+let lastDraw = 0;
+function loop(ts) {
+  if (ts - lastDraw > 100) {
+    lastDraw = ts;
+    const t1 = Date.now() / 1000;
+    try { drawSpectrum(); drawCloud(); drawPanels(t1); } catch (e) { console.error(e); }
+    document.getElementById('rate').textContent = '已收 ' + count + ' 条消息';
+  }
+  requestAnimationFrame(loop);
+}
+setInterval(() => { if (lastMsg && Date.now() / 1000 - lastMsg > 5) { try { ws.close(); } catch (e) {} } }, 2000);
+// 订阅看门狗：rosbridge 偶尔静默丢失订阅（启动时批量发送更易发生），对超时话题补订
+setInterval(() => {
+  const now = Date.now();
+  for (const [topic, type] of TOPICS)
+    if (!lastSeen[topic] || now - lastSeen[topic] > 4000) sub(topic, type);
+}, 4000);
+
+connect();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

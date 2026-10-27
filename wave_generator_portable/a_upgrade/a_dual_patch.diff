@@ -1,0 +1,322 @@
+--- a_orig_publisher.py	2026-10-15 18:11:03.154336109 +0800
++++ a_dual_publisher.py	2026-10-15 18:15:46.753865861 +0800
+@@ -825,11 +825,38 @@
+         rospy.loginfo("[SEA_STATE] 连续海况调度: %s, 每海况 %.0fs, 过渡 %.0fs",
+                       sea_state_schedule_str, sea_state_duration, transition_duration)
+ 
+-    # --- UDP point cloud output ---
++    # --- UDP point cloud output（第一路，目标 B 机）---
+     udp_enable = bool(rospy.get_param("~udp_enable", False))
+     udp_target_ip = str(rospy.get_param("~udp_target_ip", "192.168.1.100"))
+     udp_target_port = int(rospy.get_param("~udp_target_port", 5000))
+ 
++    # --- UDP 第二路（目标 C 机）：独立波场，与第一路互不相同 ---
++    # 第二路继承第一路的谱型（OCHI/JONSWAP/ISSC）与波场几何，
++    # 仅可覆盖 Hs / 浪向 / 相位种子 / 点数 / 海况调度。
++    udp2_enable = bool(rospy.get_param("~udp2_enable", False))
++    udp2_target_ip = str(rospy.get_param("~udp2_target_ip", ""))
++    udp2_target_port = int(rospy.get_param("~udp2_target_port", 5000))
++    udp2_params_port = int(rospy.get_param("~udp2_params_port", 5001))
++    udp2_n_points = int(rospy.get_param("~udp2_n_points", n_points))
++    udp2_hs = float(rospy.get_param("~udp2_hs", issc_hs))
++    udp2_dir_deg = float(rospy.get_param("~udp2_dir_deg", issc_dir_deg))
++    udp2_phase_seed = int(rospy.get_param("~udp2_phase_seed", 1337))
++    udp2_schedule_str = str(rospy.get_param("~udp2_sea_state_schedule", "")).strip()
++    udp2_hs_list: List[float] = ([float(x) for x in udp2_schedule_str.split(",")]
++                                 if udp2_schedule_str else [])
++    _udp2_dir_str = str(rospy.get_param("~udp2_sea_state_dir_list", "")).strip()
++    udp2_dir_list = ([float(x) for x in _udp2_dir_str.split(",")]
++                     if _udp2_dir_str else None)
++    if udp2_dir_list is not None and len(udp2_dir_list) != len(udp2_hs_list):
++        rospy.logwarn("[UDP2] sea_state_dir_list 长度 %d != hs_list %d，忽略段级浪向",
++                      len(udp2_dir_list), len(udp2_hs_list))
++        udp2_dir_list = None
++    udp2_sea_state_duration = float(rospy.get_param("~udp2_sea_state_duration", sea_state_duration))
++    udp2_transition_duration = float(rospy.get_param("~udp2_transition_duration", transition_duration))
++    if udp2_enable and not udp2_target_ip:
++        rospy.logerr("[UDP2] udp2_enable=true 但 udp2_target_ip 为空，已禁用第二路")
++        udp2_enable = False
++
+     # JONSWAP 谱参数（jonswap_enable=True 时优先级高于 issc_enable）
+     jonswap_enable = bool(rospy.get_param("~jonswap_enable", False))
+     jonswap_hs = float(rospy.get_param("~jonswap_hs", issc_hs))
+@@ -988,6 +1015,71 @@
+         comps_proc.append((amp, k, omega, theta, phase0))
+         comps_pub.append((amp, wl, period, direction_deg, phase0))
+ 
++    # ── 第二路波分量（独立波场，仅 UDP 输出）──
++    def _make_comps2(hs_val: float, dir_val: float) -> Tuple[List[tuple], List[tuple]]:
++        """按第一路的谱型/几何生成第二路分量，仅 Hs / 浪向 / 相位种子不同。"""
++        tp_val = tp_from_auto(tp_auto, hs_val, float(rospy.get_param("~issc_tp", 5.5)))
++        if ochi_hubble_enable:
++            _o2_tp2 = (tp_val * ochi_hubble_bimodal_tp_ratio
++                       if ochi_hubble_bimodal_enable else 0.0)
++            _o2_f2 = ochi_hubble_bimodal_frac if ochi_hubble_bimodal_enable else 0.0
++            raw = generate_ochi_hubble_components(
++                hs_val, tp_val, dir_val,
++                issc_n_components, ochi_hubble_omega_min_f, ochi_hubble_omega_max_f,
++                ochi_hubble_lambda1, udp2_phase_seed,
++                equal_energy=ochi_hubble_equal_energy,
++                tp2=_o2_tp2, frac2=_o2_f2, lam2=ochi_hubble_lambda2,
++            )
++        elif jonswap_enable:
++            _j2_tp2 = tp_val * jonswap_bimodal_tp_ratio if jonswap_bimodal_enable else 0.0
++            _j2_f2 = jonswap_bimodal_frac if jonswap_bimodal_enable else 0.0
++            raw = generate_jonswap_components(
++                hs_val, tp_val, dir_val,
++                jonswap_n_components, jonswap_omega_min_f, jonswap_omega_max_f,
++                jonswap_gamma, udp2_phase_seed,
++                equal_energy=jonswap_equal_energy,
++                tp2=_j2_tp2, frac2=_j2_f2, gamma2=jonswap_gamma2,
++            )
++        elif issc_enable:
++            _i2_tp2 = tp_val * issc_bimodal_tp_ratio if issc_bimodal_enable else 0.0
++            _i2_f2 = issc_bimodal_frac if issc_bimodal_enable else 0.0
++            raw = generate_issc_components(
++                hs_val, tp_val, dir_val,
++                issc_n_components, issc_omega_min_factor, issc_omega_max_factor,
++                udp2_phase_seed, tp2=_i2_tp2, frac2=_i2_f2,
++                dir_spread_deg=dir_spread_deg, dir_n_sub=dir_n_sub,
++            )
++        else:
++            raw = []
++        proc_out: List[tuple] = []
++        pub_out: List[tuple] = []
++        for amp, wl, period, direction_deg, phase0 in (raw or []):
++            _k2 = 2.0 * math.pi / max(wl, 1e-9)
++            _om2 = 2.0 * math.pi / max(period, 1e-9)
++            proc_out.append((amp, _k2, _om2, math.radians(direction_deg), phase0))
++            pub_out.append((amp, wl, period, direction_deg, phase0))
++        return proc_out, pub_out
++
++    comps2_proc: List[tuple] = []
++    comps2_pub: List[tuple] = []
++    _udp2_cur_hs = udp2_hs
++    _udp2_cur_dir = udp2_dir_deg
++    _udp2_t0 = 0.0  # 第二路海况调度起始时间戳（主循环内惰性设置）
++    if udp2_enable:
++        _hs2_init = udp2_hs_list[0] if udp2_hs_list else udp2_hs
++        _dir2_init = udp2_dir_list[0] if udp2_dir_list else udp2_dir_deg
++        comps2_proc, comps2_pub = _make_comps2(_hs2_init, _dir2_init)
++        _udp2_cur_hs, _udp2_cur_dir = _hs2_init, _dir2_init
++        if not comps2_proc:
++            rospy.logerr("[UDP2] 波分量生成失败（需启用 OCHI/JONSWAP/ISSC 之一），已禁用第二路")
++            udp2_enable = False
++        else:
++            rospy.loginfo(
++                "[UDP2] 独立波场启用 -> %s:%d (点云) / %d (参数)；"
++                "Hs=%.3f dir=%.1f seed=%d n_points=%d 分量=%d",
++                udp2_target_ip, udp2_target_port, udp2_params_port,
++                _hs2_init, _dir2_init, udp2_phase_seed, udp2_n_points, len(comps2_pub))
++
+     # ── 生成端统计量计算 ──
+     # 这些统计量由真值参数直接计算，代表波浪场的理论特征。
+     # 计算方法：
+@@ -1120,6 +1212,27 @@
+         hs_interp = hs_old * (1.0 - alpha) + hs_new * alpha
+         return hs_interp, f"transition_{state_idx}_{state_idx + 1}"
+ 
++    def _hs_at(hs_list, dur, trans, fallback_hs, t_elapsed):
++        """通用海况调度：返回 (hs, phase_str)。供第二路独立复用，逻辑与主路一致。"""
++        n_states = len(hs_list)
++        if n_states < 2:
++            return fallback_hs, "single"
++        cycle_dur = dur + trans
++        total_dur = n_states * dur + (n_states - 1) * trans
++        if t_elapsed >= total_dur:
++            return hs_list[-1], "final"
++        idx = int(t_elapsed // cycle_dur)
++        if idx >= n_states:
++            return hs_list[-1], "final"
++        tic = t_elapsed - idx * cycle_dur
++        if tic < dur:
++            return hs_list[idx], f"state_{idx}"
++        if idx + 1 >= n_states:
++            return hs_list[idx], f"state_{idx}"
++        alpha = (tic - dur) / trans
++        return hs_list[idx] * (1.0 - alpha) + hs_list[idx + 1] * alpha, \
++            f"transition_{idx}_{idx + 1}"
++
+     def _sample_uniform(rng: np.random.Generator, n: int) -> Tuple[np.ndarray, np.ndarray]:
+         """均匀随机采样：在矩形区域内均匀分布 n 个点。"""
+         xs = rng.uniform(x_offset, x_offset + length_x, n).astype(np.float32)
+@@ -1262,7 +1375,9 @@
+         xs: np.ndarray,
+         ys: np.ndarray,
+         t_cur: float,
++        comps=None,
+     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
++        # comps 非空时用传入的分量组（第二路独立波场），默认走全局 comps_proc
+         """计算波面高度 z 和斜率 (dz/dx, dz/dy)。
+ 
+         公式：
+@@ -1284,7 +1399,7 @@
+         # 必须用 float64 计算 phase，否则 k*x (~6.6) 被 ω*t (~1.5e9) 在 float32 中淹没
+         _xs64 = xs.astype(np.float64)
+         _ys64 = ys.astype(np.float64)
+-        for amp, k, omega, theta, phase0 in comps_proc:
++        for amp, k, omega, theta, phase0 in (comps_proc if comps is None else comps):
+             cth = math.cos(theta)
+             sth = math.sin(theta)
+             phase = k * (cth * _xs64 + sth * _ys64) - omega * t_cur + phase0
+@@ -1348,6 +1463,20 @@
+         X, Y = np.meshgrid(x_vals, y_vals, indexing="ij")
+         xs_grid = X.ravel().astype(np.float32)
+         ys_grid = Y.ravel().astype(np.float32)
++
++    # 第二路独立采样点：用自己的 RNG（种子错开），保证两份点云位置也不同
++    xs2_flat = ys2_flat = None
++    xs2_grid = ys2_grid = None
++    rng2_sample = rng2_backface = rng2_holes = None
++    if udp2_enable:
++        rng2_sample = np.random.default_rng(sample_seed + 7919)
++        rng2_backface = np.random.default_rng(sample_seed + 7919 + 1009)
++        rng2_holes = np.random.default_rng(zero_density_hole_seed + 7919)
++        if random_sampling:
++            xs2_flat, ys2_flat = _sample_points(rng2_sample, udp2_n_points)
++        else:
++            # 规则网格模式：两路共用同一组格点位置（波面高度不同）
++            xs2_grid, ys2_grid = xs_grid, ys_grid
+     fields = make_fields()
+ 
+     pub = rospy.Publisher(topic, PointCloud2, queue_size=1)
+@@ -1364,6 +1493,14 @@
+         rospy.on_shutdown(lambda s=udp_sock: s.close())
+         rospy.loginfo("[udp] point cloud output enabled -> %s:%d", udp_target_ip, udp_target_port)
+ 
++    # 第二路 UDP socket（独立波场 -> C 机）
++    udp2_sock = None
++    frame_counter2 = 0
++    if udp2_enable:
++        udp2_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        rospy.on_shutdown(lambda s=udp2_sock: s.close())
++        rospy.loginfo("[udp2] 独立波场输出 enabled -> %s:%d", udp2_target_ip, udp2_target_port)
++
+     rate = rospy.Rate(rate_hz)
+     t0 = rospy.Time.now().to_sec()
+     rng_rot = np.random.default_rng(rot_seed)
+@@ -1518,6 +1655,80 @@
+                                     frame_counter, udp_sock)
+             frame_counter += 1
+ 
++        # --- UDP 第二路：独立波场（C 机），与第一路点云完全不同 ---
++        if udp2_sock is not None and comps2_proc:
++            # 第二路海况调度（仅当配置了 udp2 自己的段级序列）
++            if udp2_hs_list:
++                if _udp2_t0 == 0.0:
++                    _udp2_t0 = t
++                _t2_elapsed = t - _udp2_t0
++                _hs2_now, _ = _hs_at(udp2_hs_list, udp2_sea_state_duration,
++                                     udp2_transition_duration, udp2_hs, _t2_elapsed)
++                _dir2_now = udp2_dir_deg
++                if udp2_dir_list is not None:
++                    _cyc2 = udp2_sea_state_duration + udp2_transition_duration
++                    _idx2 = min(int(_t2_elapsed // _cyc2), len(udp2_dir_list) - 1)
++                    _dir2_now = udp2_dir_list[_idx2]
++                if (abs(_hs2_now - _udp2_cur_hs) > 0.01
++                        or abs(_dir2_now - _udp2_cur_dir) > 0.01):
++                    _new2 = _make_comps2(_hs2_now, _dir2_now)
++                    if _new2[0]:
++                        comps2_proc[:] = _new2[0]
++                        comps2_pub[:] = _new2[1]
++                        _udp2_cur_hs, _udp2_cur_dir = _hs2_now, _dir2_now
++                        rospy.loginfo("[UDP2] 波分量已更新: Hs=%.3f dir=%.1f",
++                                      _hs2_now, _dir2_now)
++            # 采样（第二路自己的点集与空洞）
++            if random_sampling:
++                if resample_each_frame:
++                    xs2_flat, ys2_flat = _sample_points(rng2_sample, udp2_n_points)
++                _xs2, _ys2 = xs2_flat, ys2_flat
++                if bool(rospy.get_param("~zero_density_holes_enable", zero_density_holes_enable)):
++                    _holes2 = _sample_zero_density_holes(rng2_holes)
++                    _xs2, _ys2 = _apply_zero_density_holes(_xs2, _ys2, _holes2)
++            else:
++                _xs2, _ys2 = xs2_grid, ys2_grid
++            _z2, _dx2, _dy2 = _compute_surface_and_slope(_xs2, _ys2, t, comps2_proc)
++            _pts2_main = np.column_stack((_xs2, _ys2, _z2)).astype(np.float32)
++            if backface_enable:
++                _bf2 = _compute_backface_mask(_pts2_main, _dx2, _dy2)
++            else:
++                _bf2 = np.zeros(_pts2_main.shape[0], dtype=bool)
++            _front2 = np.flatnonzero(~_bf2)
++            _back2 = np.flatnonzero(_bf2)
++            _kd2 = min(1.0, max(0.0, backface_density))
++            if _kd2 <= 0.0 or _back2.size == 0:
++                _keep2 = np.empty((0,), dtype=np.int64)
++            elif _kd2 >= 1.0:
++                _keep2 = _back2
++            else:
++                _nk2 = int(round(float(_back2.size) * _kd2))
++                if _nk2 == 0:
++                    _nk2 = 1
++                _keep2 = rng2_backface.choice(_back2, size=_nk2, replace=False)
++            _pts2 = np.vstack((_pts2_main[_front2], _pts2_main[_keep2])).astype(np.float32)
++            _header2 = rospy.Header()
++            _header2.stamp = header.stamp
++            _header2.frame_id = frame_id
++            _cloud2 = pc2.create_cloud(_header2, fields, _pts2)
++            _serialize_cloud_to_udp(_cloud2, udp2_target_ip, udp2_target_port,
++                                    frame_counter2, udp2_sock)
++            frame_counter2 += 1
++            # 第二路真值参数（分量 amp,wl,period,dir,phase0）
++            if comps2_pub:
++                _flat2 = []
++                for _c2a, _c2wl, _c2tp, _c2d, _c2ph in comps2_pub:
++                    _flat2.extend([float(_c2a), float(_c2wl), float(_c2tp),
++                                   float(_c2d), float(_c2ph)])
++                _pay2 = struct.pack('<I', len(_flat2))
++                for _v2 in _flat2:
++                    _pay2 += struct.pack('<d', _v2)
++                try:
++                    udp2_sock.sendto(_pay2, (udp2_target_ip, udp2_params_port))
++                except OSError as _exc2:
++                    # 关闭竞态（on_shutdown 已关闭 socket）时忽略，避免整节点退出
++                    rospy.logwarn_throttle(5.0, "[UDP2] params sendto failed: %s", _exc2)
++
+         # ── 发布生成端波浪参数（每个分量: amp, wl, period, dir_deg, phase0） ──
+         # 被 wave_spatiotemporal_fit.py 的 _on_gen_params 接收用作真值参考
+         # v20.2: 先准备 flat 数据（ROS 发布和 UDP 转发共用）
+--- a_orig_udp.launch	2026-10-15 18:11:03.434335645 +0800
++++ a_dual_udp.launch	2026-10-15 18:17:45.441669060 +0800
+@@ -10,6 +10,21 @@
+   <arg name="udp_target_ip" default="192.168.1.100" />
+   <arg name="udp_target_port" default="5000" />
+ 
++  <!-- UDP 第二路（独立波场 -> C 机 重建端） -->
++  <!-- 继承第一路谱型/几何，仅 Hs/浪向/相位种子/点数/海况调度可独立 -->
++  <arg name="udp2_enable"      default="false" />
++  <arg name="udp2_target_ip"   default="192.168.2.150" />
++  <arg name="udp2_target_port" default="5000" />
++  <arg name="udp2_params_port" default="5001" />
++  <arg name="udp2_hs"          default="$(arg hs)" />
++  <arg name="udp2_dir_deg"     default="$(arg issc_dir_deg)" />
++  <arg name="udp2_phase_seed"  default="1337" />
++  <arg name="udp2_n_points"    default="$(arg n_points)" />
++  <arg name="udp2_sea_state_schedule" default="" />
++  <arg name="udp2_sea_state_dir_list" default="" />
++  <arg name="udp2_sea_state_duration" default="$(arg sea_state_duration)" />
++  <arg name="udp2_transition_duration" default="$(arg transition_duration)" />
++
+   <!-- Sea state -->
+   <arg name="hs"               default="0.5" />
+   <arg name="issc_dir_deg"     default="0.0" /><!-- v29.1: 海况主浪向（度，0=沿 x 轴） -->
+@@ -74,6 +89,19 @@
+     <param name="udp_enable"      value="$(arg udp_enable)" />
+     <param name="udp_target_ip"   value="$(arg udp_target_ip)" />
+     <param name="udp_target_port" value="$(arg udp_target_port)" />
++    <!-- 第二路：独立波场 -> C 机 -->
++    <param name="udp2_enable"      value="$(arg udp2_enable)" />
++    <param name="udp2_target_ip"   value="$(arg udp2_target_ip)" />
++    <param name="udp2_target_port" value="$(arg udp2_target_port)" />
++    <param name="udp2_params_port" value="$(arg udp2_params_port)" />
++    <param name="udp2_hs"          value="$(arg udp2_hs)" />
++    <param name="udp2_dir_deg"     value="$(arg udp2_dir_deg)" />
++    <param name="udp2_phase_seed"  value="$(arg udp2_phase_seed)" />
++    <param name="udp2_n_points"    value="$(arg udp2_n_points)" />
++    <param name="udp2_sea_state_schedule" value="$(arg udp2_sea_state_schedule)" />
++    <param name="udp2_sea_state_dir_list" value="$(arg udp2_sea_state_dir_list)" />
++    <param name="udp2_sea_state_duration" value="$(arg udp2_sea_state_duration)" />
++    <param name="udp2_transition_duration" value="$(arg udp2_transition_duration)" />
+ 
+     <!-- Generator: ISSC equal-energy spectrum (match v12) -->
+     <param name="issc_enable"            value="$(arg issc_enable)" />

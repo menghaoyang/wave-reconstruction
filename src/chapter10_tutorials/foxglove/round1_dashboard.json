@@ -1,0 +1,106 @@
+{
+  "configById": {
+    "plot-hs": {
+      "title": "波高 Hs (m)",
+      "topicPaths": [
+        { "topic": "/wave/summary_gen", "value": 0, "label": "真值 Hs" },
+        { "topic": "/wave/probe_grid_params", "value": 0, "label": "集合谱 Hm0" },
+        { "topic": "/wave/params_zc", "value": 2, "label": "ZC Hm0" },
+        { "topic": "/wave/params_zc", "value": 0, "label": "ZC H1/3" },
+        { "topic": "/wave/params_sig", "value": 0, "label": "SIG Hs" }
+      ],
+      "showXAxisLabels": false,
+      "showLegend": true
+    },
+    "plot-tp": {
+      "title": "周期 Tp / Tm (s)",
+      "topicPaths": [
+        { "topic": "/wave/summary_gen", "value": 1, "label": "真值 Tp" },
+        { "topic": "/wave/probe_grid_params", "value": 1, "label": "集合谱 Tp" },
+        { "topic": "/wave/probe_grid_params", "value": 2, "label": "集合谱 Tm" },
+        { "topic": "/wave/params_zc", "value": 1, "label": "ZC Tp" },
+        { "topic": "/wave/params_zc", "value": 5, "label": "ZC Tm" }
+      ],
+      "showXAxisLabels": false,
+      "showLegend": true
+    },
+    "plot-dir": {
+      "title": "浪向 (deg)",
+      "topicPaths": [
+        { "topic": "/wave/summary_gen", "value": 2, "label": "真值浪向" },
+        { "topic": "/wave/probe_dir", "value": 0, "label": "探针阵列测向" },
+        { "topic": "/wave/grad_dir", "value": 0, "label": "梯度帧测向(0~180)" }
+      ],
+      "showXAxisLabels": false,
+      "showLegend": true
+    },
+    "plot-npts": {
+      "title": "点云数 / 网格统计",
+      "topicPaths": [
+        { "topic": "/wave/grid_stats", "value": 4, "label": "总点数" },
+        { "topic": "/wave/grid_stats", "value": 5, "label": "有效点数" },
+        { "topic": "/wave/grid_stats", "value": 1, "label": "填充率×100" }
+      ],
+      "showXAxisLabels": true,
+      "showLegend": true
+    },
+    "plot-err": {
+      "title": "逐样本误差 (/wave/params_error)",
+      "topicPaths": [
+        { "topic": "/wave/params_error", "value": 1, "label": "Hs 误差 (m)" },
+        { "topic": "/wave/params_error", "value": 2, "label": "Tp 误差 (s)" },
+        { "topic": "/wave/params_error", "value": 0, "label": "浪向误差 (deg)" }
+      ],
+      "showXAxisLabels": true,
+      "showLegend": true
+    },
+    "plot-zc": {
+      "title": "ZC 融合序列 (zc_probe_diagnostics)",
+      "topicPaths": [
+        { "topic": "/wave/zc_probe_diagnostics", "value": 6, "label": "融合 H1/3" },
+        { "topic": "/wave/zc_probe_diagnostics", "value": 7, "label": "融合 Hm0" }
+      ],
+      "showXAxisLabels": true,
+      "showLegend": true
+    },
+    "plot-probe-grid-n": {
+      "title": "全域探针网格 (49 探针)",
+      "topicPaths": [
+        { "topic": "/wave/probe_grid_params", "value": 3, "label": "有效探针数" },
+        { "topic": "/wave/probe_grid_params", "value": 4, "label": "总探针数" },
+        { "topic": "/wave/probe_dir", "value": 3, "label": "测向相关系数 x" },
+        { "topic": "/wave/probe_dir", "value": 4, "label": "测向相关系数 y" }
+      ],
+      "showXAxisLabels": true,
+      "showLegend": true
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {},
+  "layout": {
+    "direction": "row",
+    "first": {
+      "direction": "column",
+      "first": { "id": "plot-hs", "type": "plot" },
+      "second": { "id": "plot-tp", "type": "plot" }
+    },
+    "second": {
+      "direction": "column",
+      "first": {
+        "direction": "column",
+        "first": { "id": "plot-dir", "type": "plot" },
+        "second": {
+          "direction": "row",
+          "first": { "id": "plot-npts", "type": "plot" },
+          "second": { "id": "plot-err", "type": "plot" }
+        }
+      },
+      "second": {
+        "direction": "row",
+        "first": { "id": "plot-zc", "type": "plot" },
+        "second": { "id": "plot-probe-grid-n", "type": "plot" }
+      }
+    }
+  }
+}

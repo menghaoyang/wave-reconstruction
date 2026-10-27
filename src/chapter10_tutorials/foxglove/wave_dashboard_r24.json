@@ -1,0 +1,372 @@
+{
+  "_readme": "第2.4轮仪表盘（10 面板）：左列 波浪谱/波浪周期/波高/波向，中部 3D 波面点云，右列 横摇/纵摇/垂荡/潮位/点云数量。波浪谱用 /wave/probe_grid_spec_psd（array-index X 轴，df=1/120 Hz）；该话题由 scripts/spectrum_splitter.py 从 /wave/probe_grid_spectrum 拆出。",
+  "configById": {
+    "Plot!spec": {
+      "paths": [
+        {
+          "value": "/wave/probe_grid_spec_psd.data",
+          "label": "S(f) 谱密度",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime",
+          "showLine": true,
+          "lineSize": 1.5
+        }
+      ],
+      "xAxisVal": "index",
+      "title": "波浪谱",
+      "foxglovePanelTitle": "波浪谱",
+      "isSynced": true,
+      "showLegend": false,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!tp": {
+      "paths": [
+        {
+          "value": "/wave/probe_grid_params.data[1]",
+          "label": "集合谱 Tp (s)",
+          "enabled": true,
+          "color": "#f5774d",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/params_zc.data[1]",
+          "label": "ZC Tp 谱峰 (s)",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/params_zc.data[5]",
+          "label": "ZC Tm (s)",
+          "enabled": true,
+          "color": "#a175c7",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/summary_gen.data[1]",
+          "label": "真值 Tp (s)",
+          "enabled": true,
+          "color": "#ffffff",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "波浪周期",
+      "foxglovePanelTitle": "波浪周期",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!hs": {
+      "paths": [
+        {
+          "value": "/wave/probe_grid_params.data[0]",
+          "label": "集合谱 Hm0 (m)",
+          "enabled": true,
+          "color": "#f5774d",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/params_zc.data[0]",
+          "label": "ZC H1/3 (m)",
+          "enabled": true,
+          "color": "#4ecb71",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/params_zc.data[2]",
+          "label": "ZC Hm0 (m)",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/params_sig.data[0]",
+          "label": "SIG Hs (m)",
+          "enabled": true,
+          "color": "#a175c7",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/summary_gen.data[0]",
+          "label": "真值 Hs (m)",
+          "enabled": true,
+          "color": "#ffffff",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "波高",
+      "foxglovePanelTitle": "波高",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": 0,
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!dir": {
+      "paths": [
+        {
+          "value": "/wave/probe_dir.data[0]",
+          "label": "探针阵列 (deg)",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/grad_dir.data[0]",
+          "label": "梯度张量 0~180 (deg)",
+          "enabled": true,
+          "color": "#9aa0a6",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/summary_gen.data[2]",
+          "label": "真值方向 (deg)",
+          "enabled": true,
+          "color": "#ffffff",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "波向",
+      "foxglovePanelTitle": "波向",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": -10,
+      "maxYValue": 200,
+      "followingViewWidth": 300
+    },
+    "3D!cloud": {
+      "cameraState": {
+        "distance": 45,
+        "perspective": true,
+        "phi": 1.1,
+        "theta": 0.9,
+        "target": [25, 0, 0],
+        "targetOffset": [25, 0, 0],
+        "fovy": 0.8
+      },
+      "followTf": "livox_frame",
+      "followMode": "follow-pose",
+      "scene": {},
+      "transforms": {},
+      "topics": {
+        "/livox/lidar": {
+          "visible": true,
+          "colorMode": "flat",
+          "flatColor": "#9480edff",
+          "pointSize": 1.5,
+          "pointShape": "circle",
+          "decayTime": 0
+        }
+      },
+      "layers": {},
+      "publish": {
+        "type": "point",
+        "poseTopic": "/move_base_simple/goal",
+        "pointTopic": "/clicked_point",
+        "poseEstimationTopic": "/initialpose",
+        "poseColor": "#ff0000ff",
+        "pointColor": "#ff0000ff",
+        "pointSize": 5
+      },
+      "imageMode": {}
+    },
+    "Plot!roll": {
+      "paths": [
+        {
+          "value": "/wave/rot_angles.data[0]",
+          "label": "Roll (deg)",
+          "enabled": true,
+          "color": "#f5774d",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "横摇",
+      "foxglovePanelTitle": "横摇",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!pitch": {
+      "paths": [
+        {
+          "value": "/wave/rot_angles.data[1]",
+          "label": "Pitch (deg)",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "纵摇",
+      "foxglovePanelTitle": "纵摇",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!heave": {
+      "paths": [
+        {
+          "value": "/wave/heave.data[0]",
+          "label": "Heave (m)",
+          "enabled": true,
+          "color": "#4ecb71",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "垂荡",
+      "foxglovePanelTitle": "垂荡",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!tide": {
+      "paths": [
+        {
+          "value": "/wave/params_sig.data[2]",
+          "label": "潮位 (m)",
+          "enabled": true,
+          "color": "#4ecb71",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "潮位",
+      "foxglovePanelTitle": "潮位",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": "",
+      "maxYValue": "",
+      "followingViewWidth": 300
+    },
+    "Plot!count": {
+      "paths": [
+        {
+          "value": "/wave/grid_stats.data[4]",
+          "label": "总点数",
+          "enabled": true,
+          "color": "#4e98e2",
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/wave/grid_stats.data[5]",
+          "label": "网格有效点数",
+          "enabled": true,
+          "color": "#f5774d",
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "title": "点云数量",
+      "foxglovePanelTitle": "点云数量",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showPlotValuesInLegend": true,
+      "minYValue": 0,
+      "maxYValue": "",
+      "followingViewWidth": 300
+    }
+  },
+  "globalVariables": {},
+  "layout": {
+    "direction": "row",
+    "first": {
+      "direction": "row",
+      "first": {
+        "direction": "column",
+        "first": "Plot!spec",
+        "second": {
+          "direction": "column",
+          "first": "Plot!tp",
+          "second": {
+            "direction": "column",
+            "first": "Plot!hs",
+            "second": "Plot!dir",
+            "splitPercentage": 45
+          },
+          "splitPercentage": 26
+        },
+        "splitPercentage": 25
+      },
+      "second": "3D!cloud",
+      "splitPercentage": 30
+    },
+    "second": {
+      "direction": "column",
+      "first": "Plot!roll",
+      "second": {
+        "direction": "column",
+        "first": "Plot!pitch",
+        "second": {
+          "direction": "column",
+          "first": "Plot!heave",
+          "second": {
+            "direction": "column",
+            "first": "Plot!tide",
+            "second": "Plot!count",
+            "splitPercentage": 50
+          },
+          "splitPercentage": 33.3333
+        },
+        "splitPercentage": 25
+      },
+      "splitPercentage": 20
+    },
+    "splitPercentage": 76.67
+  },
+  "playbackConfig": {
+    "speed": 1,
+    "messageOrder": "receiveTime"
+  },
+  "userNodes": {}
+}

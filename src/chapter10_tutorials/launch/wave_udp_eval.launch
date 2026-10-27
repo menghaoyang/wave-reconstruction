@@ -1,0 +1,100 @@
+<launch>
+  <!-- ================================================================ -->
+  <!-- wave_udp_eval.launch                                             -->
+  <!-- C 机（重建端）侧闭环评估：UDP 接收 + 重建 + 评估/CSV                -->
+  <!--                                                                  -->
+  <!-- 与 wave_jonswap_seastate_eval.launch 的唯一区别：                  -->
+  <!--   **不启动本地生成端**，点云由 A 机经网线 UDP 送来（A→C 独立链路）。 -->
+  <!--                                                                  -->
+  <!-- 真值来源：A 机经 UDP 送来的分量表 → 接收端换算为 /wave/summary_gen  -->
+  <!--   = Float32 [Hs, Tp, Dir]，与本地生成端时的真值话题完全一致。        -->
+  <!--                                                                  -->
+  <!-- 用法：                                                            -->
+  <!--   roslaunch chapter10_tutorials wave_udp_eval.launch \            -->
+  <!--     csv_prefix:=r27_2026..._c1_L20 x_min:=-10 x_max:=10 \         -->
+  <!--     y_min:=-10 y_max:=10 zc_probe_radii:=1.5                      -->
+  <!-- ================================================================ -->
+
+  <arg name="rviz_enable" default="false" />
+  <arg name="csv_prefix"  default="wave_eval" />
+
+  <!-- 拟合域（方域，中心在原点；A 机生成 S×S 方域 ⇒ 此处按 ±S/2 裁剪） -->
+  <arg name="x_min" default="-10.0" />
+  <arg name="x_max" default="10.0" />
+  <arg name="y_min" default="-10.0" />
+  <arg name="y_max" default="10.0" />
+
+  <!-- 探针阵列：12×12 铺满拟合域，半径 1.5 m（第 2.7 轮） -->
+  <arg name="probe_grid_nx"  default="3" />
+  <arg name="probe_grid_ny"  default="3" />
+  <arg name="zc_probe_radii" default="1.5" />
+  <!-- R3.12：显式探针盒心（空=自动=首帧点 bbox 中心，随机撒点下会随机偏离
+       视场原点导致角部点出盒；"0.0,0.0" 固定盒心于视场中心，全覆盖） -->
+  <arg name="zc_probe_centers" default="0.0,0.0" />
+
+  <arg name="foxglove_enable" default="false" />
+
+  <!-- 旧口径对照开关（默认关闭）：hs_apod = 孔径反卷积、zc_h13_cal = H1/3 口径表。
+       两者都属于"事后系数修正"，生产默认不用（主口径为时域 4σ 与时域 SIG）。
+       仅在需要记录对照证据时置 true。 -->
+  <arg name="hs_apod_enable"    default="false" />
+  <arg name="zc_h13_cal_enable" default="false" />
+
+  <!-- R3.12：噪点过滤器开关（随机撒点模式下时序一致性过滤物理前提不成立，
+       默认全关；固定网格/空洞场实验如需可显式置 true） -->
+  <arg name="temporal_enable" default="false" />
+  <arg name="ror_enable"      default="false" />
+  <arg name="sor_enable"      default="false" />
+  <arg name="mcf_enable"      default="false" />
+
+  <!-- 1) UDP 点云 + 真值接收 -->
+  <!-- publish_stamp_source=now：点云 stamp 用**本机到达时刻**。
+       跨机场景下 A 机时钟与本机可能不一致（实测 A 慢约 11.7 s），若沿用包内
+       stamp 则下游所有"时间比较"（发布节流、窗口裁剪、陈旧度判断）都会跨时钟，
+       实测会导致 ZC 诊断在启动后无法再发布。用本机时钟彻底规避。 -->
+  <include file="$(find chapter10_tutorials)/launch/wave_udp_receiver.launch">
+    <arg name="publish_stamp_source" value="now" />
+  </include>
+
+  <!-- 2) 重建端：无固定 -15° 变换 ⇒ rotation_deg=0；姿态补偿关闭（UDP 不传姿态角） -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction.launch">
+    <arg name="rviz_enable" value="false" />
+    <arg name="reconstruction_method" value="fft" />
+    <arg name="rotation_deg" value="0.0" />
+    <arg name="x_min" value="$(arg x_min)" />
+    <arg name="x_max" value="$(arg x_max)" />
+    <arg name="y_min" value="$(arg y_min)" />
+    <arg name="y_max" value="$(arg y_max)" />
+    <arg name="zc_probe_grid_nx" value="$(arg probe_grid_nx)" />
+    <arg name="zc_probe_grid_ny" value="$(arg probe_grid_ny)" />
+    <arg name="zc_probe_radii" value="$(arg zc_probe_radii)" />
+    <arg name="zc_probe_centers" value="$(arg zc_probe_centers)" />
+    <arg name="rot_compensate_enable" value="false" />
+    <arg name="sig_enable" value="true" />
+    <arg name="zc_enable" value="true" />
+    <arg name="udp_enable" value="false" />
+    <arg name="udp_camera_bridge_enable" value="false" />
+    <arg name="record_enable" value="false" />
+    <arg name="foxglove_enable" value="$(arg foxglove_enable)" />
+    <arg name="hs_apod_enable" value="$(arg hs_apod_enable)" />
+    <arg name="zc_h13_cal_enable" value="$(arg zc_h13_cal_enable)" />
+    <arg name="temporal_enable" value="$(arg temporal_enable)" />
+    <arg name="ror_enable" value="$(arg ror_enable)" />
+    <arg name="sor_enable" value="$(arg sor_enable)" />
+    <arg name="mcf_enable" value="$(arg mcf_enable)" />
+  </include>
+
+  <!-- 3) 评估端 + CSV（真值取 /wave/summary_gen，由接收端从 UDP 分量表换算） -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction_eval.launch">
+    <arg name="gen_enable" value="false" />
+    <arg name="wave_enable" value="false" />
+    <arg name="method" value="fft" />
+    <arg name="eval_mode" value="full" />
+    <arg name="est_topic" value="/wave/params" />
+    <arg name="eval_gen_use_params" value="false" />
+    <arg name="enable_eval_node" value="true" />
+    <arg name="enable_csv_logger" value="true" />
+    <arg name="enable_eval_plots" value="true" />
+    <arg name="csv_prefix" value="$(arg csv_prefix)" />
+  </include>
+</launch>

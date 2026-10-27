@@ -1,0 +1,178 @@
+<launch>
+  <arg name="method" default="fft" />
+  <arg name="reconstruction_method" default="$(arg method)" />
+  <arg name="fit_only_mode" default="false" />
+  <arg name="csv_output_dir" default="/home/ouc/catkin_ws/wave_eval" />
+  <arg name="csv_use_timestamp_dir" default="false" />
+  <arg name="csv_prefix" default="wave_eval" />
+  <arg name="sig_enable" default="true" />
+  <arg name="zc_enable" default="false" />
+  <arg name="udp_enable" default="false" />
+  <arg name="eval_mode" default="sig" />
+  <arg name="est_topic" default="/wave/params_sig" />
+  <arg name="eval_error_topic" default="/wave/params_error" />
+  <arg name="eval_stats_topic" default="/wave/params_error_stats" />
+  <arg name="eval_period_compare_enable" default="false" />
+  <arg name="eval_sig_period_index" default="1" />
+  <arg name="eval_ns" default="/" />
+  <arg name="enable_eval_node" default="true" />
+  <arg name="enable_csv_logger" default="true" />
+  <arg name="enable_eval_plots" default="true" />
+  <arg name="eval_plot_layout" default="hs_tp_herr_herrpct" />
+  <arg name="eval_plot_show_gen_td" default="true" />
+  <arg name="eval_plot_period_sec" default="5.0" />
+  <arg name="eval_plot_max_points" default="3000" />
+  <arg name="eval_plot_gen_h_topic" default="/wave/summary_gen" />
+  <arg name="eval_plot_gen_params_topic" default="/wave/params_gen" />
+  <arg name="eval_plot_gen_h13_topic" default="/wave/summary_gen_h13" />
+  <arg name="eval_plot_gen_period_topic" default="/wave/summary_gen" />
+  <arg name="eval_plot_gen_dir_topic" default="/wave/summary_gen" />
+  <arg name="eval_plot_recon_h_topic" default="/wave/params" />
+  <arg name="eval_plot_recon_h_sig_topic" default="/wave/params_sig" />
+  <arg name="eval_plot_recon_h13_topic" default="/wave/params_zc" />
+  <arg name="eval_plot_recon_period_topic" default="/wave/params" />
+  <arg name="eval_plot_recon_tp_fft_topic" default="/wave/params" />
+  <arg name="eval_plot_recon_tp_zc_topic" default="/wave/params_zc" />
+  <arg name="eval_plot_recon_dir_topic" default="/wave/params" />
+  <arg name="eval_plot_period_compare_enable" default="false" />
+  <arg name="eval_plot_recon_tide_topic" default="/wave/params_sig" />
+  <arg name="eval_plot_gen_h_index" default="0" />
+  <arg name="eval_plot_gen_period_index" default="1" />
+  <arg name="eval_plot_gen_dir_index" default="2" />
+  <arg name="eval_plot_recon_h_index" default="1" />
+  <arg name="eval_plot_recon_h_sig_index" default="0" />
+  <arg name="eval_plot_recon_h13_index" default="0" />
+  <arg name="eval_plot_recon_period_index" default="2" />
+  <arg name="eval_plot_recon_tp_fft_index" default="2" />
+  <arg name="eval_plot_recon_tp_zc_index" default="1" />
+  <arg name="eval_plot_recon_dir_index" default="0" />
+  <arg name="eval_plot_gen_td_window_sec" default="600.0" />
+  <arg name="eval_plot_gen_td_dt" default="0.05" />
+  <arg name="eval_plot_show_gen_h13_truth" default="true" />
+  <arg name="eval_plot_show_recon_hm0" default="true" />
+  <arg name="eval_plot_recon_hm0_topic" default="/wave/params_zc" />
+  <arg name="eval_plot_recon_hm0_index" default="2" />
+  <arg name="eval_sig_truth_mode" default="spectral" />
+  <arg name="eval_sig_est_height_mode" default="index" />
+  <arg name="eval_sig_est_height_index" default="0" />
+  <arg name="eval_height_thresh_mode" default="relative_gen" />
+  <arg name="eval_height_thresh_ratio" default="0.05" />
+  <arg name="eval_height_thresh_min_m" default="0.0" />
+
+  <!-- 闭环联调：生成端（波浪点云真值源）与重建端（波要素估计）随评估端一起启动 -->
+  <arg name="gen_enable" default="true" />
+  <arg name="wave_enable" default="true" />
+  <arg name="gen_length_x" default="220.0" />
+  <arg name="gen_use_components_arg" default="true" />
+  <arg name="gen_components" default="[[0.18,100.0,8.0,18.0,0.0],[0.15,81.0,7.2,25.0,0.0],[0.13,125.0,9.0,12.0,0.0]]" />
+  <arg name="proc_x_max" default="220.0" />
+  <!-- 仿真校验用：合成点云/IMU 均为绝对姿态，关闭零位标定可避免恒定残余倾角 -->
+  <arg name="recon_imu_zero_enable" default="true" />
+  <!-- 便携版生成器 /wave/params_gen 为 Float64（评估节点按 Float32 订阅），
+       需设 false 改用 /wave/summary_gen 作为真值源 -->
+  <arg name="eval_gen_use_params" default="true" />
+
+  <!-- 生成端：合成波浪点云 + 真值参数发布（仿真时关闭 RViz 与观测 UDP 桥） -->
+  <group if="$(arg gen_enable)">
+    <include file="$(find chapter10_tutorials)/launch/wave_irregular_with_rviz.launch">
+      <arg name="rviz_enable" value="false" />
+      <arg name="gen_use_components_arg" value="$(arg gen_use_components_arg)" />
+      <arg name="gen_components" value="$(arg gen_components)" />
+      <arg name="length_x" value="$(arg gen_length_x)" />
+    </include>
+  </group>
+
+  <!-- 重建端：点云 → 波要素（仿真时关闭 UDP 发送与录包） -->
+  <group if="$(arg wave_enable)">
+    <include file="$(find chapter10_tutorials)/launch/wave_reconstruction.launch">
+      <arg name="rviz_enable" value="false" />
+      <arg name="reconstruction_method" value="$(arg reconstruction_method)" />
+      <arg name="fit_only_mode" value="$(arg fit_only_mode)" />
+      <arg name="sig_enable" value="$(arg sig_enable)" />
+      <arg name="zc_enable" value="$(arg zc_enable)" />
+      <arg name="x_max" value="$(arg proc_x_max)" />
+      <arg name="udp_enable" value="false" />
+      <arg name="udp_camera_bridge_enable" value="false" />
+      <arg name="record_enable" value="false" />
+      <arg name="foxglove_enable" value="false" />
+      <arg name="imu_zero_enable" value="$(arg recon_imu_zero_enable)" />
+    </include>
+  </group>
+  <!-- Evaluator -->
+  <group ns="$(arg eval_ns)">
+    <node if="$(arg enable_eval_node)" pkg="chapter10_tutorials" type="wave_reconstruction_eval.py" name="wave_reconstruction_eval" output="screen">
+      <param name="eval_mode" value="$(arg eval_mode)" />
+      <param name="error_topic" value="$(arg eval_error_topic)" />
+      <param name="stats_topic" value="$(arg eval_stats_topic)" />
+      <param name="period_compare_enable" value="$(arg eval_period_compare_enable)" />
+      <param name="use_model_params" value="false" />
+      <param name="est_topic" value="$(arg est_topic)" />
+      <param name="gen_use_params" value="$(arg eval_gen_use_params)" />
+      <param name="gen_use_dispersion" value="true" />
+      <param name="dir_ambiguity_180" value="true" />
+      <param name="dir_thresh_deg" value="10.0" />
+      <param name="height_thresh_m" value="0.1" />
+      <param name="height_thresh_mode" value="$(arg eval_height_thresh_mode)" />
+      <param name="height_thresh_ratio" value="$(arg eval_height_thresh_ratio)" />
+      <param name="height_thresh_min_m" value="$(arg eval_height_thresh_min_m)" />
+      <param name="period_thresh_s" value="0.5" />
+      <param name="sig_truth_mode" value="$(arg eval_sig_truth_mode)" />
+      <param name="sig_est_height_mode" value="$(arg eval_sig_est_height_mode)" />
+      <param name="sig_est_height_index" value="$(arg eval_sig_est_height_index)" />
+      <param name="sig_est_period_index" value="$(arg eval_sig_period_index)" />
+      <param name="gen_h13_window_sec" value="$(arg eval_plot_gen_td_window_sec)" />
+      <param name="gen_h13_dt" value="$(arg eval_plot_gen_td_dt)" />
+    </node>
+  </group>
+
+  <!-- CSV Logger -->
+  <group ns="$(arg eval_ns)">
+    <node if="$(arg enable_csv_logger)" pkg="chapter10_tutorials" type="wave_reconstruction_csv_logger.py" name="wave_reconstruction_csv_logger" output="screen">
+      <param name="error_topic" value="$(arg eval_error_topic)" />
+      <param name="stats_topic" value="$(arg eval_stats_topic)" />
+      <param name="output_dir" value="$(arg csv_output_dir)" />
+      <param name="use_timestamp_dir" value="$(arg csv_use_timestamp_dir)" />
+      <param name="timestamp_format" value="%Y%m%d_%H%M%S" />
+      <param name="prefix" value="$(arg csv_prefix)" />
+      <param name="flush_each_write" value="true" />
+      <param name="plot_enable" value="$(arg enable_eval_plots)" />
+      <param name="plot_layout" value="$(arg eval_plot_layout)" />
+      <param name="plot_show_gen_td" value="$(arg eval_plot_show_gen_td)" />
+      <param name="plot_show_gen_h13_truth" value="$(arg eval_plot_show_gen_h13_truth)" />
+      <param name="plot_show_recon_hm0" value="$(arg eval_plot_show_recon_hm0)" />
+      <param name="plot_period_sec" value="$(arg eval_plot_period_sec)" />
+      <param name="plot_max_points" value="$(arg eval_plot_max_points)" />
+      <param name="gen_height_topic" value="$(arg eval_plot_gen_h_topic)" />
+      <param name="gen_params_topic" value="$(arg eval_plot_gen_params_topic)" />
+      <param name="gen_h13_topic" value="$(arg eval_plot_gen_h13_topic)" />
+      <param name="gen_h13_index" value="0" />
+      <param name="gen_period_topic" value="$(arg eval_plot_gen_period_topic)" />
+      <param name="gen_dir_topic" value="$(arg eval_plot_gen_dir_topic)" />
+      <param name="recon_height_topic" value="$(arg eval_plot_recon_h_topic)" />
+      <param name="recon_h_sig_topic" value="$(arg eval_plot_recon_h_sig_topic)" />
+      <param name="recon_h13_topic" value="$(arg eval_plot_recon_h13_topic)" />
+      <param name="recon_period_topic" value="$(arg eval_plot_recon_period_topic)" />
+      <param name="recon_tp_fft_topic" value="$(arg eval_plot_recon_tp_fft_topic)" />
+      <param name="recon_tp_zc_topic" value="$(arg eval_plot_recon_tp_zc_topic)" />
+      <param name="recon_dir_topic" value="$(arg eval_plot_recon_dir_topic)" />
+      <param name="period_compare_enable" value="$(arg eval_plot_period_compare_enable)" />
+      <param name="gen_height_index" value="$(arg eval_plot_gen_h_index)" />
+      <param name="gen_period_index" value="$(arg eval_plot_gen_period_index)" />
+      <param name="gen_dir_index" value="$(arg eval_plot_gen_dir_index)" />
+      <param name="recon_height_index" value="$(arg eval_plot_recon_h_index)" />
+      <param name="recon_h_sig_index" value="$(arg eval_plot_recon_h_sig_index)" />
+      <param name="recon_h13_index" value="$(arg eval_plot_recon_h13_index)" />
+      <param name="recon_hm0_topic" value="$(arg eval_plot_recon_hm0_topic)" />
+      <param name="recon_hm0_index" value="$(arg eval_plot_recon_hm0_index)" />
+      <param name="recon_tide_topic" value="$(arg eval_plot_recon_tide_topic)" />
+      <param name="recon_tide_index" value="2" />
+      <param name="recon_period_index" value="$(arg eval_plot_recon_period_index)" />
+      <param name="recon_tp_fft_index" value="$(arg eval_plot_recon_tp_fft_index)" />
+      <param name="recon_tp_zc_index" value="$(arg eval_plot_recon_tp_zc_index)" />
+      <param name="recon_dir_index" value="$(arg eval_plot_recon_dir_index)" />
+      <param name="gen_td_window_sec" value="$(arg eval_plot_gen_td_window_sec)" />
+      <param name="gen_td_dt" value="$(arg eval_plot_gen_td_dt)" />
+      <param name="zc_probe_topic" value="/wave/zc_probe_diagnostics" />
+    </node>
+  </group>
+</launch>

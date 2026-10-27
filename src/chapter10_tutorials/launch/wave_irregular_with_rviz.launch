@@ -1,0 +1,262 @@
+<launch>
+  <!-- 基础开关 -->
+  <arg name="rviz_enable" default="true" />
+  <arg name="rviz_config" default="$(find chapter10_tutorials)/rviz/wave_fit_surface_view.rviz" />
+  <arg name="gen_use_components_arg" default="true" />
+
+  <!-- 输出话题与坐标系 -->
+  <arg name="topic" default="/livox/lidar" />
+  <arg name="frame_id" default="livox_frame" />
+  <arg name="params_topic" default="/wave/params_gen" />
+  <arg name="summary_topic" default="/wave/summary_gen" />
+  <arg name="h13_topic" default="/wave/summary_gen_h13" />
+  <arg name="rot_topic" default="/wit/imu" />
+  <arg name="image_name_topic" default="/wave/image_name" />
+
+  <!-- 生成端核心参数 -->
+  <arg name="rate" default="10.0" />
+  <arg name="image_name_rate" default="10.0" />
+  <arg name="length_x" default="120.0" />
+  <arg name="width_y" default="40.0" />
+  <arg name="dx" default="0.25" />
+  <arg name="dy" default="0.25" />
+
+  <!-- 采样参数 -->
+  <arg name="random_sampling" default="true" />
+  <arg name="n_points" default="320" />
+  <arg name="sample_seed" default="42" />
+  <arg name="sampling_mode" default="gaussian" />
+  <arg name="gaussian_center" default="[72.0, 0.0]" />
+  <arg name="gaussian_std" default="[18.0, 8.0]" />
+  <arg name="mixture_ratio" default="0.7" />
+  <arg name="gaussian_truncate" default="true" />
+  <arg name="resample_each_frame" default="false" />
+
+  <!-- 相位参数 -->
+  <arg name="phase_random" default="false" />
+  <arg name="phase_seed" default="1" />
+
+  <!-- 姿态扰动参数 -->
+  <arg name="rot_enable" default="true" />
+  <arg name="rot_max_deg" default="[5.0, 5.0, 0.0]" />
+  <arg name="rot_seed" default="7" />
+  <arg name="rot_each_frame" default="true" />
+  <arg name="rot_signal_mode" default="sine" />
+  <arg name="rot_sine_amp_deg" default="[2.0, 2.0, 0.0]" />
+  <arg name="rot_sine_freq_hz" default="[0.05, 0.07, 0.0]" />
+  <arg name="rot_walk_step_deg" default="[0.15, 0.15, 0.0]" />
+  <arg name="rot_zero_enable" default="false" />
+  <arg name="rot_zero_init_samples" default="30" />
+  <arg name="rot_publish_relative_imu" default="false" />
+
+  <!-- 固定外参变换（与 rot_enable 独立） -->
+  <arg name="fixed_transform_enable" default="true" />
+  <arg name="fixed_rot_y_deg" default="-15.0" />
+  <arg name="fixed_z_offset_m" default="-10.0" />
+
+  <!-- 观测效应模块（逼近真实船载激光雷达观测） -->
+  <arg name="obs_enable" default="true" />
+  <arg name="obs_reflectivity_enable" default="true" />
+  <arg name="obs_reflectivity_field_scale_xy" default="[18.0, 8.0]" />
+  <arg name="obs_keep_ratio_min" default="0.08" />
+  <arg name="obs_keep_ratio_max" default="1.0" />
+  <arg name="obs_frame_dropout_prob" default="0.20" />
+  <arg name="obs_frame_dropout_scale_min" default="0.20" />
+  <arg name="obs_frame_dropout_scale_max" default="0.60" />
+  <arg name="obs_range_decay_ref_m" default="55.0" />
+  <arg name="obs_slope_drop_scale" default="0.70" />
+  <arg name="obs_ship_speed_mps" default="1.2" />
+  <arg name="obs_particle_motion_enable" default="true" />
+  <arg name="obs_particle_orbit_scale" default="0.35" />
+  <arg name="obs_particle_drift_scale" default="0.04" />
+  <arg name="obs_foam_enable" default="true" />
+  <arg name="obs_foam_field_scale_xy" default="[12.0, 5.0]" />
+  <arg name="obs_foam_z_quantile" default="0.88" />
+  <arg name="obs_surface_thickness_enable" default="true" />
+  <arg name="obs_surface_thickness_sigma_m" default="0.02" />
+  <arg name="obs_surface_thickness_foam_sigma_m" default="0.05" />
+  <arg name="obs_nonstationary_enable" default="true" />
+  <arg name="obs_nonstationary_field_scale_xy" default="[20.0, 7.0]" />
+  <arg name="obs_nonstationary_burst_gain" default="0.12" />
+  <arg name="obs_nonstationary_roughness_sigma_m" default="0.02" />
+  <arg name="obs_air_noise_enable" default="true" />
+  <arg name="obs_air_noise_ratio" default="0.005" />
+  <arg name="obs_air_noise_count" default="0" />
+  <arg name="obs_air_noise_z_range" default="[0.5, 3.0]" />
+  <arg name="obs_air_noise_cluster_spread_xy" default="[0.6, 0.35]" />
+  <arg name="obs_air_noise_forward_bias" default="1.1" />
+  <arg name="obs_air_noise_crest_offset_z" default="[0.2, 0.8]" />
+
+  <!-- H1/3 真值估计参数 -->
+  <arg name="h13_window_sec" default="600.0" />
+  <arg name="h13_dt" default="0.05" />
+
+  <!-- 单分量后备模式 -->
+  <arg name="gen_amp" default="0.20" />
+  <arg name="gen_wavelength" default="100.0" />
+  <arg name="gen_period" default="8.0" />
+  <arg name="gen_dir_deg" default="0.0" />
+  <arg name="gen_phase0" default="0.0" />
+
+  <!-- 多分量模式 -->
+  <arg name="gen_components" default="[[0.18,100.0,8.0,18.0,0.0],[0.15,81.0,7.2,25.0,0.0],[0.13,125.0,9.0,12.0,0.0]]" />
+
+  <group if="$(arg gen_use_components_arg)">
+    <node pkg="chapter10_tutorials" type="wave_irregular_publisher.py" name="wave_irregular_publisher" output="screen">
+      <param name="topic" value="$(arg topic)" />
+      <param name="frame_id" value="$(arg frame_id)" />
+      <param name="params_topic" value="$(arg params_topic)" />
+      <param name="summary_topic" value="$(arg summary_topic)" />
+      <param name="h13_topic" value="$(arg h13_topic)" />
+      <param name="rot_topic" value="$(arg rot_topic)" />
+      <param name="image_name_topic" value="$(arg image_name_topic)" />
+      <param name="rate" value="$(arg rate)" />
+      <param name="image_name_rate" value="$(arg image_name_rate)" />
+      <param name="length_x" value="$(arg length_x)" />
+      <param name="width_y" value="$(arg width_y)" />
+      <param name="dx" value="$(arg dx)" />
+      <param name="dy" value="$(arg dy)" />
+      <param name="random_sampling" value="$(arg random_sampling)" />
+      <param name="n_points" value="$(arg n_points)" />
+      <param name="sample_seed" value="$(arg sample_seed)" />
+      <param name="sampling_mode" value="$(arg sampling_mode)" />
+      <rosparam subst_value="true" param="gaussian_center">$(arg gaussian_center)</rosparam>
+      <rosparam subst_value="true" param="gaussian_std">$(arg gaussian_std)</rosparam>
+      <param name="mixture_ratio" value="$(arg mixture_ratio)" />
+      <param name="gaussian_truncate" value="$(arg gaussian_truncate)" />
+      <param name="resample_each_frame" value="$(arg resample_each_frame)" />
+      <param name="phase_random" value="$(arg phase_random)" />
+      <param name="phase_seed" value="$(arg phase_seed)" />
+      <param name="rot_enable" value="$(arg rot_enable)" />
+      <rosparam subst_value="true" param="rot_max_deg">$(arg rot_max_deg)</rosparam>
+      <param name="rot_seed" value="$(arg rot_seed)" />
+      <param name="rot_each_frame" value="$(arg rot_each_frame)" />
+      <param name="rot_signal_mode" value="$(arg rot_signal_mode)" />
+      <rosparam subst_value="true" param="rot_sine_amp_deg">$(arg rot_sine_amp_deg)</rosparam>
+      <rosparam subst_value="true" param="rot_sine_freq_hz">$(arg rot_sine_freq_hz)</rosparam>
+      <rosparam subst_value="true" param="rot_walk_step_deg">$(arg rot_walk_step_deg)</rosparam>
+      <param name="rot_zero_enable" value="$(arg rot_zero_enable)" />
+      <param name="rot_zero_init_samples" value="$(arg rot_zero_init_samples)" />
+      <param name="rot_publish_relative_imu" value="$(arg rot_publish_relative_imu)" />
+      <param name="fixed_transform_enable" value="$(arg fixed_transform_enable)" />
+      <param name="fixed_rot_y_deg" value="$(arg fixed_rot_y_deg)" />
+      <param name="fixed_z_offset_m" value="$(arg fixed_z_offset_m)" />
+      <param name="obs_enable" value="$(arg obs_enable)" />
+      <param name="obs_reflectivity_enable" value="$(arg obs_reflectivity_enable)" />
+      <rosparam subst_value="true" param="obs_reflectivity_field_scale_xy">$(arg obs_reflectivity_field_scale_xy)</rosparam>
+      <param name="obs_keep_ratio_min" value="$(arg obs_keep_ratio_min)" />
+      <param name="obs_keep_ratio_max" value="$(arg obs_keep_ratio_max)" />
+      <param name="obs_frame_dropout_prob" value="$(arg obs_frame_dropout_prob)" />
+      <param name="obs_frame_dropout_scale_min" value="$(arg obs_frame_dropout_scale_min)" />
+      <param name="obs_frame_dropout_scale_max" value="$(arg obs_frame_dropout_scale_max)" />
+      <param name="obs_range_decay_ref_m" value="$(arg obs_range_decay_ref_m)" />
+      <param name="obs_slope_drop_scale" value="$(arg obs_slope_drop_scale)" />
+      <param name="obs_ship_speed_mps" value="$(arg obs_ship_speed_mps)" />
+      <param name="obs_particle_motion_enable" value="$(arg obs_particle_motion_enable)" />
+      <param name="obs_particle_orbit_scale" value="$(arg obs_particle_orbit_scale)" />
+      <param name="obs_particle_drift_scale" value="$(arg obs_particle_drift_scale)" />
+      <param name="obs_foam_enable" value="$(arg obs_foam_enable)" />
+      <rosparam subst_value="true" param="obs_foam_field_scale_xy">$(arg obs_foam_field_scale_xy)</rosparam>
+      <param name="obs_foam_z_quantile" value="$(arg obs_foam_z_quantile)" />
+      <param name="obs_surface_thickness_enable" value="$(arg obs_surface_thickness_enable)" />
+      <param name="obs_surface_thickness_sigma_m" value="$(arg obs_surface_thickness_sigma_m)" />
+      <param name="obs_surface_thickness_foam_sigma_m" value="$(arg obs_surface_thickness_foam_sigma_m)" />
+      <param name="obs_nonstationary_enable" value="$(arg obs_nonstationary_enable)" />
+      <rosparam subst_value="true" param="obs_nonstationary_field_scale_xy">$(arg obs_nonstationary_field_scale_xy)</rosparam>
+      <param name="obs_nonstationary_burst_gain" value="$(arg obs_nonstationary_burst_gain)" />
+      <param name="obs_nonstationary_roughness_sigma_m" value="$(arg obs_nonstationary_roughness_sigma_m)" />
+      <param name="obs_air_noise_enable" value="$(arg obs_air_noise_enable)" />
+      <param name="obs_air_noise_ratio" value="$(arg obs_air_noise_ratio)" />
+      <param name="obs_air_noise_count" value="$(arg obs_air_noise_count)" />
+      <rosparam subst_value="true" param="obs_air_noise_z_range">$(arg obs_air_noise_z_range)</rosparam>
+      <rosparam subst_value="true" param="obs_air_noise_cluster_spread_xy">$(arg obs_air_noise_cluster_spread_xy)</rosparam>
+      <param name="obs_air_noise_forward_bias" value="$(arg obs_air_noise_forward_bias)" />
+      <rosparam subst_value="true" param="obs_air_noise_crest_offset_z">$(arg obs_air_noise_crest_offset_z)</rosparam>
+      <param name="h13_window_sec" value="$(arg h13_window_sec)" />
+      <param name="h13_dt" value="$(arg h13_dt)" />
+      <rosparam subst_value="true" param="components">$(arg gen_components)</rosparam>
+    </node>
+  </group>
+
+  <group unless="$(arg gen_use_components_arg)">
+    <node pkg="chapter10_tutorials" type="wave_irregular_publisher.py" name="wave_irregular_publisher" output="screen">
+      <param name="topic" value="$(arg topic)" />
+      <param name="frame_id" value="$(arg frame_id)" />
+      <param name="params_topic" value="$(arg params_topic)" />
+      <param name="summary_topic" value="$(arg summary_topic)" />
+      <param name="h13_topic" value="$(arg h13_topic)" />
+      <param name="rot_topic" value="$(arg rot_topic)" />
+      <param name="image_name_topic" value="$(arg image_name_topic)" />
+      <param name="rate" value="$(arg rate)" />
+      <param name="image_name_rate" value="$(arg image_name_rate)" />
+      <param name="length_x" value="$(arg length_x)" />
+      <param name="width_y" value="$(arg width_y)" />
+      <param name="dx" value="$(arg dx)" />
+      <param name="dy" value="$(arg dy)" />
+      <param name="random_sampling" value="$(arg random_sampling)" />
+      <param name="n_points" value="$(arg n_points)" />
+      <param name="sample_seed" value="$(arg sample_seed)" />
+      <param name="sampling_mode" value="$(arg sampling_mode)" />
+      <rosparam subst_value="true" param="gaussian_center">$(arg gaussian_center)</rosparam>
+      <rosparam subst_value="true" param="gaussian_std">$(arg gaussian_std)</rosparam>
+      <param name="mixture_ratio" value="$(arg mixture_ratio)" />
+      <param name="gaussian_truncate" value="$(arg gaussian_truncate)" />
+      <param name="resample_each_frame" value="$(arg resample_each_frame)" />
+      <param name="phase_random" value="$(arg phase_random)" />
+      <param name="phase_seed" value="$(arg phase_seed)" />
+      <param name="rot_enable" value="$(arg rot_enable)" />
+      <rosparam subst_value="true" param="rot_max_deg">$(arg rot_max_deg)</rosparam>
+      <param name="rot_seed" value="$(arg rot_seed)" />
+      <param name="rot_each_frame" value="$(arg rot_each_frame)" />
+      <param name="rot_signal_mode" value="$(arg rot_signal_mode)" />
+      <rosparam subst_value="true" param="rot_sine_amp_deg">$(arg rot_sine_amp_deg)</rosparam>
+      <rosparam subst_value="true" param="rot_sine_freq_hz">$(arg rot_sine_freq_hz)</rosparam>
+      <rosparam subst_value="true" param="rot_walk_step_deg">$(arg rot_walk_step_deg)</rosparam>
+      <param name="rot_zero_enable" value="$(arg rot_zero_enable)" />
+      <param name="rot_zero_init_samples" value="$(arg rot_zero_init_samples)" />
+      <param name="rot_publish_relative_imu" value="$(arg rot_publish_relative_imu)" />
+      <param name="fixed_transform_enable" value="$(arg fixed_transform_enable)" />
+      <param name="fixed_rot_y_deg" value="$(arg fixed_rot_y_deg)" />
+      <param name="fixed_z_offset_m" value="$(arg fixed_z_offset_m)" />
+      <param name="obs_enable" value="$(arg obs_enable)" />
+      <param name="obs_reflectivity_enable" value="$(arg obs_reflectivity_enable)" />
+      <rosparam subst_value="true" param="obs_reflectivity_field_scale_xy">$(arg obs_reflectivity_field_scale_xy)</rosparam>
+      <param name="obs_keep_ratio_min" value="$(arg obs_keep_ratio_min)" />
+      <param name="obs_keep_ratio_max" value="$(arg obs_keep_ratio_max)" />
+      <param name="obs_frame_dropout_prob" value="$(arg obs_frame_dropout_prob)" />
+      <param name="obs_frame_dropout_scale_min" value="$(arg obs_frame_dropout_scale_min)" />
+      <param name="obs_frame_dropout_scale_max" value="$(arg obs_frame_dropout_scale_max)" />
+      <param name="obs_range_decay_ref_m" value="$(arg obs_range_decay_ref_m)" />
+      <param name="obs_slope_drop_scale" value="$(arg obs_slope_drop_scale)" />
+      <param name="obs_ship_speed_mps" value="$(arg obs_ship_speed_mps)" />
+      <param name="obs_particle_motion_enable" value="$(arg obs_particle_motion_enable)" />
+      <param name="obs_particle_orbit_scale" value="$(arg obs_particle_orbit_scale)" />
+      <param name="obs_particle_drift_scale" value="$(arg obs_particle_drift_scale)" />
+      <param name="obs_foam_enable" value="$(arg obs_foam_enable)" />
+      <rosparam subst_value="true" param="obs_foam_field_scale_xy">$(arg obs_foam_field_scale_xy)</rosparam>
+      <param name="obs_foam_z_quantile" value="$(arg obs_foam_z_quantile)" />
+      <param name="obs_surface_thickness_enable" value="$(arg obs_surface_thickness_enable)" />
+      <param name="obs_surface_thickness_sigma_m" value="$(arg obs_surface_thickness_sigma_m)" />
+      <param name="obs_surface_thickness_foam_sigma_m" value="$(arg obs_surface_thickness_foam_sigma_m)" />
+      <param name="obs_nonstationary_enable" value="$(arg obs_nonstationary_enable)" />
+      <rosparam subst_value="true" param="obs_nonstationary_field_scale_xy">$(arg obs_nonstationary_field_scale_xy)</rosparam>
+      <param name="obs_nonstationary_burst_gain" value="$(arg obs_nonstationary_burst_gain)" />
+      <param name="obs_nonstationary_roughness_sigma_m" value="$(arg obs_nonstationary_roughness_sigma_m)" />
+      <param name="obs_air_noise_enable" value="$(arg obs_air_noise_enable)" />
+      <param name="obs_air_noise_ratio" value="$(arg obs_air_noise_ratio)" />
+      <param name="obs_air_noise_count" value="$(arg obs_air_noise_count)" />
+      <rosparam subst_value="true" param="obs_air_noise_z_range">$(arg obs_air_noise_z_range)</rosparam>
+      <rosparam subst_value="true" param="obs_air_noise_cluster_spread_xy">$(arg obs_air_noise_cluster_spread_xy)</rosparam>
+      <param name="obs_air_noise_forward_bias" value="$(arg obs_air_noise_forward_bias)" />
+      <rosparam subst_value="true" param="obs_air_noise_crest_offset_z">$(arg obs_air_noise_crest_offset_z)</rosparam>
+      <param name="h13_window_sec" value="$(arg h13_window_sec)" />
+      <param name="h13_dt" value="$(arg h13_dt)" />
+      <rosparam subst_value="true" param="components">[[ $(arg gen_amp), $(arg gen_wavelength), $(arg gen_period), $(arg gen_dir_deg), $(arg gen_phase0) ]]</rosparam>
+    </node>
+  </group>
+
+  <node if="$(arg rviz_enable)" pkg="rviz" type="rviz" name="wave_irregular_rviz"
+        args="-d $(arg rviz_config)" output="screen">
+    <!-- 复用现有 RViz 配置 -->
+  </node>
+</launch>

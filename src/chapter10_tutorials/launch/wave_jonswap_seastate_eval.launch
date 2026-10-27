@@ -1,0 +1,128 @@
+<launch>
+  <!-- 五海况 JONSWAP 闭环评估：便携版生成端 + 重建端 + 评估端 + RViz + Foxglove
+       运行示例：
+         roslaunch chapter10_tutorials wave_jonswap_seastate_eval.launch \
+           csv_prefix:=jonswap70_$(date +%Y%m%d_%H%M%S) -->
+
+  <arg name="rviz_enable" default="true" />
+  <arg name="rviz_config" default="$(find chapter10_tutorials)/rviz/wave_fit_surface_view.rviz" />
+
+  <!-- 生成端（便携版 v30.7：JONSWAP 谱 + 段级海况调度） -->
+  <arg name="rate" default="10.0" />
+  <arg name="length_x" default="70.0" />
+  <arg name="width_y" default="70.0" />
+  <arg name="n_points" default="4500" />
+  <arg name="sea_state_schedule" default="0.5,1.0,2.0,3.0,4.0" />
+  <arg name="sea_state_dir_list" default="" />
+  <arg name="sea_state_duration" default="900.0" />
+  <arg name="transition_duration" default="60.0" />
+  <arg name="jonswap_n_components" default="10" />
+  <arg name="jonswap_dir_deg" default="0.0" />
+  <!-- JONSWAP 离散方式：false=均匀Δω（默认），true=等能量（CDF 逆变换，等振幅） -->
+  <arg name="jonswap_equal_energy" default="false" />
+  <!-- 双峰 JONSWAP（风浪+涌浪）：Tp2 = Tp1 × jonswap_bimodal_tp_ratio，
+       jonswap_bimodal_frac = 涌浪（第二峰）能量占比；两峰各按 Hs 归一化，总能量守恒 -->
+  <arg name="jonswap_bimodal_enable" default="false" />
+  <arg name="jonswap_bimodal_tp_ratio" default="1.35" />
+  <arg name="jonswap_bimodal_frac" default="0.35" />
+  <!-- Ochi-Hubble 双峰谱（ochi_enable=true 时优先级最高，覆盖 JONSWAP/ISSC）：
+       S(ω) = S_OH(ω; Hs√(1-w2), Tp1, λ1) + S_OH(ω; Hs√w2, Tp2, λ2)
+       λ 大=谱窄=峰高；λ2>λ1 时 Tp2/Tp1 太小会两峰融合成单峰，
+       故 ochi_tp_ratio 默认 2.0（数值扫过：两峰 5.1/10.2 s，谷深 0.75）。 -->
+  <arg name="ochi_enable" default="false" />
+  <arg name="ochi_lambda1" default="1.5" />
+  <arg name="ochi_lambda2" default="3.0" />
+  <arg name="ochi_tp_ratio" default="2.0" />
+  <arg name="ochi_frac2" default="0.35" />
+  <arg name="ochi_n_components" default="10" />
+  <arg name="ochi_equal_energy" default="true" />
+  <arg name="ochi_bimodal_enable" default="true" />
+  <arg name="csv_prefix" default="wave_eval" />
+  <!-- 重建端 x 距离窗（需与波场尺寸匹配） -->
+  <arg name="x_min" default="1.0" />
+  <arg name="x_max" default="70.0" />
+  <!-- 全域探针网格（铺满拟合域：50m 场 + 2m 半径盒 → 12×12 间距≈4.2m 无缝覆盖） -->
+  <arg name="probe_grid_nx" default="12" />
+  <arg name="probe_grid_ny" default="12" />
+  <arg name="foxglove_enable" default="true" />
+  <!-- 波致姿态可视化：true 时按船位处波面解析解发布 /wave/rot_angles 与 /wave/heave -->
+  <arg name="rot_from_wave_enable" default="true" />
+  <arg name="rot_response_gain" default="1.0" />
+
+  <node pkg="chapter10_tutorials" type="wave_irregular_publisher_portable.py" name="wave_irregular_publisher" output="screen">
+    <param name="topic" value="/livox/lidar" />
+    <param name="frame_id" value="livox_frame" />
+    <param name="rate" value="$(arg rate)" />
+    <param name="length_x" value="$(arg length_x)" />
+    <param name="width_y" value="$(arg width_y)" />
+    <param name="random_sampling" value="true" />
+    <param name="sampling_mode" value="uniform" />
+    <param name="n_points" value="$(arg n_points)" />
+    <param name="resample_each_frame" value="false" />
+    <param name="phase_random" value="true" />
+    <param name="rot_enable" value="false" />
+    <param name="rot_from_wave_enable" value="$(arg rot_from_wave_enable)" />
+    <param name="rot_response_gain" value="$(arg rot_response_gain)" />
+    <param name="heave_topic" value="/wave/heave" />
+    <param name="backface_enable" value="true" />
+    <param name="backface_density" value="0.15" />
+    <param name="issc_enable" value="false" />
+    <param name="jonswap_enable" value="true" />
+    <param name="jonswap_hs" value="0.5" />
+    <param name="tp_auto" value="true" />
+    <param name="jonswap_dir_deg" value="$(arg jonswap_dir_deg)" />
+    <param name="jonswap_n_components" value="$(arg jonswap_n_components)" />
+    <param name="jonswap_equal_energy" value="$(arg jonswap_equal_energy)" />
+    <param name="jonswap_bimodal_enable" value="$(arg jonswap_bimodal_enable)" />
+    <param name="jonswap_bimodal_tp_ratio" value="$(arg jonswap_bimodal_tp_ratio)" />
+    <param name="jonswap_bimodal_frac" value="$(arg jonswap_bimodal_frac)" />
+    <param name="ochi_enable" value="$(arg ochi_enable)" />
+    <param name="ochi_lambda1" value="$(arg ochi_lambda1)" />
+    <param name="ochi_lambda2" value="$(arg ochi_lambda2)" />
+    <param name="ochi_tp_ratio" value="$(arg ochi_tp_ratio)" />
+    <param name="ochi_frac2" value="$(arg ochi_frac2)" />
+    <param name="ochi_n_components" value="$(arg ochi_n_components)" />
+    <param name="ochi_equal_energy" value="$(arg ochi_equal_energy)" />
+    <param name="ochi_bimodal_enable" value="$(arg ochi_bimodal_enable)" />
+    <param name="sea_state_schedule" value="$(arg sea_state_schedule)" />
+    <param name="sea_state_dir_list" value="$(arg sea_state_dir_list)" />
+    <param name="sea_state_duration" value="$(arg sea_state_duration)" />
+    <param name="transition_duration" value="$(arg transition_duration)" />
+    <param name="h13_window_sec" value="600.0" />
+    <param name="h13_dt" value="0.05" />
+  </node>
+
+  <!-- 重建端：便携版无固定 -15° 变换，rotation_deg 必须为 0；x 窗须覆盖波场 -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction.launch">
+    <arg name="rviz_enable" value="false" />
+    <arg name="reconstruction_method" value="fft" />
+    <arg name="rotation_deg" value="0.0" />
+    <arg name="x_min" value="$(arg x_min)" />
+    <arg name="x_max" value="$(arg x_max)" />
+    <arg name="zc_probe_grid_nx" value="$(arg probe_grid_nx)" />
+    <arg name="zc_probe_grid_ny" value="$(arg probe_grid_ny)" />
+    <arg name="rot_compensate_enable" value="false" />
+    <arg name="sig_enable" value="true" />
+    <arg name="zc_enable" value="true" />
+    <arg name="udp_enable" value="false" />
+    <arg name="udp_camera_bridge_enable" value="false" />
+    <arg name="record_enable" value="false" />
+    <arg name="foxglove_enable" value="$(arg foxglove_enable)" />
+  </include>
+
+  <!-- 评估端 + CSV：全参数模式（浪向/波高/周期），真值取自 /wave/summary_gen -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction_eval.launch">
+    <arg name="gen_enable" value="false" />
+    <arg name="wave_enable" value="false" />
+    <arg name="method" value="fft" />
+    <arg name="eval_mode" value="full" />
+    <arg name="est_topic" value="/wave/params" />
+    <arg name="eval_gen_use_params" value="false" />
+    <arg name="enable_eval_node" value="true" />
+    <arg name="enable_csv_logger" value="true" />
+    <arg name="enable_eval_plots" value="true" />
+    <arg name="csv_prefix" value="$(arg csv_prefix)" />
+  </include>
+
+  <node if="$(arg rviz_enable)" pkg="rviz" type="rviz" name="wave_rviz" args="-d $(arg rviz_config)" output="screen" />
+</launch>

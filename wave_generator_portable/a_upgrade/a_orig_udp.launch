@@ -1,0 +1,145 @@
+<launch>
+  <!-- ================================================ -->
+  <!-- wave_irregular_publisher_udp.launch               -->
+  <!-- 独立生成器（机器A）：ISSC 谱 + UDP 点云输出       -->
+  <!-- 用法: roslaunch ... hs:=0.5 issc_n_components:=10 -->
+  <!-- ================================================ -->
+
+  <!-- UDP -->
+  <arg name="udp_enable"    default="true" />
+  <arg name="udp_target_ip" default="192.168.1.100" />
+  <arg name="udp_target_port" default="5000" />
+
+  <!-- Sea state -->
+  <arg name="hs"               default="0.5" />
+  <arg name="issc_dir_deg"     default="0.0" /><!-- v29.1: 海况主浪向（度，0=沿 x 轴） -->
+  <!-- v29.3: 连续轮段级浪向（逗号分隔，与 sea_state_schedule 等长；空=全程 issc_dir_deg） -->
+  <arg name="sea_state_dir_list" default="" />
+  <arg name="issc_n_components" default="10" />
+  <arg name="issc_enable"      default="true" />
+  <!-- v27: 双峰谱（第二峰 Tp2=tp_ratio·Tp1，能量占比 frac2；默认关闭=单峰） -->
+  <arg name="issc_bimodal_enable"   default="false" />
+  <arg name="issc_bimodal_frac"     default="0.3" />
+  <arg name="issc_bimodal_tp_ratio" default="1.6" />
+  <!-- v27.5: JONSWAP 谱（优先级高于 ISSC；N 继承 issc_n_components） -->
+  <arg name="jonswap_enable"        default="false" />
+  <arg name="jonswap_gamma"         default="3.3" />
+  <!-- v30.34: 双峰 JONSWAP（工程常用双峰谱）——Tp2=ratio·Tp1，次峰能量占比 frac2，
+       次峰峰增强因子 gamma2（风浪窄 γ≈3.3+ / 涌浪宽 γ≈1–2）。默认关闭=单峰兼容；
+       双峰时强制等能量离散。峰2 波长需落在观测域内（λp2 ≲ Lx/2，见 v27 报告）。 -->
+  <arg name="jonswap_bimodal_enable"   default="false" />
+  <arg name="jonswap_bimodal_frac"     default="0.3" />
+  <arg name="jonswap_bimodal_tp_ratio" default="1.6" />
+  <arg name="jonswap_gamma2"           default="1.5" />
+  <!-- v31.0: Ochi-Hubble 六参数谱（优先级最高；真双峰：λ 同时控峰锐度与高频尾
+       ω^{-(4λ+1)}，JONSWAP 尾固定 ω⁻⁵）。λ=1 → P-M（与 JONSWAP γ=1 等价）。
+       单峰：S(ω;Hs,ωp1,λ1)；双峰：S1(ω;Hs1,ωp1,λ1)+S2(ω;Hs2,ωp2,λ2)，
+       Hs1=Hs√(1-frac2), Hs2=Hs√frac2 ⇒ Hs²=Hs1²+Hs2²（全域解析精确）。
+       半功率相对带宽：λ1=2.0→0.413（风浪窄）, λ2=1.0→0.576（涌浪=PM 形）。
+       N 继承 issc_n_components。双峰强制等能量离散。 -->
+  <arg name="ochi_hubble_enable"        default="false" />
+  <arg name="ochi_hubble_lambda1"       default="2.0" />
+  <arg name="ochi_hubble_lambda2"       default="1.0" />
+  <arg name="ochi_hubble_bimodal_enable"   default="false" />
+  <arg name="ochi_hubble_bimodal_frac"     default="0.3" />
+  <arg name="ochi_hubble_bimodal_tp_ratio" default="1.6" />
+  <arg name="ochi_hubble_equal_energy"     default="false" />
+  <!-- 带下界因子：小 λ 峰低频尾较肥，需精确配比时用 0.4（见源码注释） -->
+  <arg name="ochi_hubble_omega_min_factor" default="0.5" />
+  <arg name="ochi_hubble_omega_max_factor" default="3.0" />
+  <arg name="backface_density"      default="1.0" />
+  <!-- v31.0: 短峰波方向谱宽度（度，0=长峰）与方向子波数 -->
+  <arg name="dir_spread_deg" default="0.0" />
+  <arg name="dir_n_sub"     default="3" /><!-- v28.2: 背波面保留密度（1.0=全保留） -->
+  <arg name="jonswap_equal_energy"  default="true" />
+  <!-- v20: 连续变化海况调度（为空时退回单海况模式） -->
+  <arg name="sea_state_schedule"   default="" />
+  <arg name="sea_state_duration"   default="900" />
+  <arg name="transition_duration"  default="60" />
+
+  <!-- Point cloud params (match v12 wave_stfit_live defaults) -->
+  <!-- v27.4+ 延伸默认开：点云域 [-50,250]（length_x=300、x_offset=-50），
+       4500 点保持与 200m@3000 同密度 -->
+  <arg name="n_points"   default="4500" />
+  <arg name="rate"       default="10.0" />
+  <arg name="length_x"   default="300.0" />
+  <arg name="x_offset"   default="-50.0" />
+  <arg name="width_y"    default="30.0" />
+  <arg name="topic"      default="/livox/lidar" />
+  <arg name="frame_id"   default="livox_frame" />
+
+  <node pkg="chapter10_tutorials" type="wave_irregular_publisher.py"
+        name="wave_irregular_publisher" output="screen">
+    <!-- UDP output -->
+    <param name="udp_enable"      value="$(arg udp_enable)" />
+    <param name="udp_target_ip"   value="$(arg udp_target_ip)" />
+    <param name="udp_target_port" value="$(arg udp_target_port)" />
+
+    <!-- Generator: ISSC equal-energy spectrum (match v12) -->
+    <param name="issc_enable"            value="$(arg issc_enable)" />
+    <param name="issc_hs"                value="$(arg hs)" />
+    <param name="issc_dir_deg"           value="$(arg issc_dir_deg)" />
+    <param name="sea_state_dir_list"       value="$(arg sea_state_dir_list)" />
+    <param name="issc_n_components"      value="$(arg issc_n_components)" />
+    <param name="issc_omega_min_factor"  value="0.5" />
+    <param name="issc_omega_max_factor"  value="3.0" />
+    <param name="issc_phase_seed"        value="42" />
+    <!-- v27: 双峰谱 -->
+    <param name="issc_bimodal_enable"    value="$(arg issc_bimodal_enable)" />
+    <param name="issc_bimodal_frac"      value="$(arg issc_bimodal_frac)" />
+    <param name="issc_bimodal_tp_ratio"  value="$(arg issc_bimodal_tp_ratio)" />
+    <!-- v27.5: JONSWAP 谱 -->
+    <param name="jonswap_enable"         value="$(arg jonswap_enable)" />
+    <param name="jonswap_gamma"          value="$(arg jonswap_gamma)" />
+    <param name="jonswap_equal_energy"   value="$(arg jonswap_equal_energy)" />
+    <!-- v30.34: 双峰 JONSWAP -->
+    <param name="jonswap_bimodal_enable"   value="$(arg jonswap_bimodal_enable)" />
+    <param name="jonswap_bimodal_frac"     value="$(arg jonswap_bimodal_frac)" />
+    <param name="jonswap_bimodal_tp_ratio" value="$(arg jonswap_bimodal_tp_ratio)" />
+    <param name="jonswap_gamma2"           value="$(arg jonswap_gamma2)" />
+    <!-- v31.0: Ochi-Hubble 六参数谱 -->
+    <param name="ochi_hubble_enable"             value="$(arg ochi_hubble_enable)" />
+    <param name="ochi_hubble_lambda1"            value="$(arg ochi_hubble_lambda1)" />
+    <param name="ochi_hubble_lambda2"            value="$(arg ochi_hubble_lambda2)" />
+    <param name="ochi_hubble_bimodal_enable"     value="$(arg ochi_hubble_bimodal_enable)" />
+    <param name="ochi_hubble_bimodal_frac"       value="$(arg ochi_hubble_bimodal_frac)" />
+    <param name="ochi_hubble_bimodal_tp_ratio"   value="$(arg ochi_hubble_bimodal_tp_ratio)" />
+    <param name="ochi_hubble_equal_energy"       value="$(arg ochi_hubble_equal_energy)" />
+    <param name="ochi_hubble_omega_min_factor"   value="$(arg ochi_hubble_omega_min_factor)" />
+    <param name="ochi_hubble_omega_max_factor"   value="$(arg ochi_hubble_omega_max_factor)" />
+    <!-- v20: 连续变化海况调度 -->
+    <param name="sea_state_schedule"     value="$(arg sea_state_schedule)" />
+    <param name="sea_state_duration"     value="$(arg sea_state_duration)" />
+    <param name="transition_duration"    value="$(arg transition_duration)" />
+
+    <!-- Sampling (match v12) -->
+    <param name="n_points"           value="$(arg n_points)" />
+    <param name="rate"               value="$(arg rate)" />
+    <param name="length_x"           value="$(arg length_x)" />
+    <param name="x_offset"           value="$(arg x_offset)" />
+    <param name="width_y"            value="$(arg width_y)" />
+    <param name="dx"                 value="0.4" />
+    <param name="dy"                 value="0.4" />
+    <param name="topic"              value="$(arg topic)" />
+    <param name="frame_id"           value="$(arg frame_id)" />
+    <param name="random_sampling"    value="true" />
+    <param name="resample_each_frame" value="true" />
+    <param name="sampling_mode"      value="mixture" />
+    <param name="mixture_ratio"      value="0.70" />
+    <param name="phase_random"       value="true" />
+    <param name="phase_seed"         value="1" />
+    <param name="sample_seed"        value="42" />
+    <param name="gaussian_truncate" value="true"  />
+    <param name="zero_density_holes_enable" value="false" />
+    <param name="backface_enable"    value="true" />
+    <!-- v28.2: 背波面保留密度改为 arg 透传（默认 1.0=全保留，与历史一致；
+         实验传 backface_density:=0.15 模拟 LiDAR 背波面稀疏） -->
+    <param name="backface_density"   value="$(arg backface_density)" />
+    <param name="dir_spread_deg" value="$(arg dir_spread_deg)" />
+    <param name="dir_n_sub"     value="$(arg dir_n_sub)" />
+    <param name="rot_enable"         value="false" />
+    <rosparam param="zero_density_hole_count_range">[2, 6]</rosparam>
+    <rosparam param="zero_density_hole_radius_range">[4.0, 10.0]</rosparam>
+    <rosparam param="lidar_origin">[0.0, 0.0, 2.0]</rosparam>
+  </node>
+</launch>

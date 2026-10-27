@@ -1,0 +1,20 @@
+# 构建与运行产物
+build/
+devel/
+logs/
+.catkin_workspace
+certs/
+
+# 大型数据文件
+wave_bags/
+pg.csv
+*.bag
+
+# Python 产物
+__pycache__/
+*.pyc
+
+# wave_eval：仅跟踪结题报告文档（.md），忽略全部数据 CSV/图件
+wave_eval/**
+!wave_eval/**/
+!wave_eval/**/*.md

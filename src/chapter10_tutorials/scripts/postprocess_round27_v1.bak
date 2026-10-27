@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""第 2.7 轮（拟合域极缩 L=20/12 m，A→C 跨机 UDP）后处理。
+
+与第 2.6 轮的差异：
+  - 域尺寸：50→30 m  ⇒  **20 / 12 m**（L/λp1 下探到 0.074，验判据外推）
+  - 探针半径：2.0 → **1.5 m**
+  - 点云由 A 机（生成端）经网线 UDP 送来（C 机不本地生成）
+  - 无 fix 对照组（14 格全部为密度恒定的主序列）
+  - 谱型仍为 Ochi-Hubble 双峰（λ1=1.5 / λ2=3.0 / τ=2.0 / w2=0.35 / N=10）
+
+核心问题：第 2.6 轮给出的渐变判据（|偏差|<10 % ⇔ L/λp1 ≳ 1.39）能否外推到
+L/λp1 ≈ 0.074？哪些估计量仍然可用？
+
+复用 postprocess_round26.py 的模块级函数（纯函数，无副作用），避免重复实现。
+"""
+import csv
+import glob
+import importlib.util
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib import font_manager
+import matplotlib.pyplot as plt
+
+# ---------- 复用第 2.6 轮的函数库 ----------
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location(
+    "_pp26", os.path.join(_HERE, "postprocess_round26.py")
+)
+pp26 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(pp26)          # 模块级只定义常量/函数，main 受 __main__ 保护
+
+load_echo = pp26.load_echo
+load_spectrum_frames = pp26.load_spectrum_frames
+load_csvlogger = pp26.load_csvlogger
+win_stat = pp26.win_stat
+wrap180 = pp26.wrap180
+lam_p1 = pp26.lam_p1
+nominal_tp = pp26.nominal_tp
+dual_peak_stats = pp26.dual_peak_stats
+quantization_bound = pp26.quantization_bound
+ochi_line_periods = pp26.ochi_line_periods
+fe_regression = pp26.fe_regression
+sinc = pp26.sinc
+spatial_suppression = pp26.spatial_suppression
+spatial_suppression_1c = pp26.spatial_suppression_1c
+
+_REG = {f.name for f in font_manager.fontManager.ttflist}
+for _zh in ("Noto Sans CJK SC", "Noto Sans CJK JP", "WenQuanYi Micro Hei", "AR PL UMing CN"):
+    if _zh in _REG:
+        plt.rcParams["font.sans-serif"] = [_zh, "DejaVu Sans"]
+        plt.rcParams["axes.unicode_minus"] = False
+        break
+
+EV = "/home/ouc/catkin_ws/wave_eval"
+OUT = os.environ.get(
+    "OUT", "/home/ouc/catkin_ws/src/docs/report/20261016_round27_domain_extreme"
+)
+PREFIX_BASE = os.environ.get("PREFIX", "")
+
+WIN_LO, WIN_HI = 350.0, 880.0
+TP_BAND = (2.0, 45.0)
+TP_BAND_OPS = (2.5, 20.0)
+
+CONDS = {
+    "c1": ("Hs4.0@5", 4.0, 5.0),
+    "c2": ("Hs4.0@45", 4.0, 45.0),
+    "c3": ("Hs4.0@90", 4.0, 90.0),
+    "c4": ("Hs0.5@45", 0.5, 45.0),
+    "c5": ("Hs1.0@45", 1.0, 45.0),
+    "c6": ("Hs2.0@45", 2.0, 45.0),
+    "c7": ("Hs3.0@45", 3.0, 45.0),
+}
+DOMAINS = [20, 12]
+
+
+def discover_prefix():
+    """自动发现最新的 r27 前缀基名。"""
+    if PREFIX_BASE:
+        return PREFIX_BASE
+    cands = sorted(glob.glob(f"{EV}/r27_*_manifest.csv"))
+    if not cands:
+        return ""
+    return os.path.basename(cands[-1])[: -len("_manifest.csv")]
+
+
+def collect(prefix):
+    """读取全部格：文件名为 <prefix>_c<N>_L<M>_series.csv。"""
+    man = {}
+    mp = f"{EV}/{prefix}_manifest.csv"
+    if os.path.exists(mp):
+        for r in csv.DictReader(open(mp)):
+            man[r["prefix"]] = r
+    rows = []
+    for f in sorted(glob.glob(f"{EV}/{prefix}_*_series.csv")):
+        base = os.path.basename(f)[: -len("_series.csv")]
+        tag = base[len(prefix) + 1:]                    # c1_L20
+        parts = tag.split("_")
+        if len(parts) < 2:
+            continue
+        cid = parts[0]
+        try:
+            L = int(parts[1][1:])
+        except ValueError:
+            continue
+        if cid not in CONDS:
+            continue
+        name, hs, dir_true = CONDS[cid]
+        ser = load_csvlogger(f)
+        if not ser:
+            continue
+        t0 = float(ser[0]["t_sec"])
+
+        pg = load_echo(f"{EV}/{base}_probe_grid.csv", 5)
+        pdr = load_echo(f"{EV}/{base}_probe_dir.csv", 7)
+        gdir = load_echo(f"{EV}/{base}_grad_dir.csv", 4)
+        gst = load_echo(f"{EV}/{base}_grid_stats.csv", 6)
+        tim = load_echo(f"{EV}/{base}_timing.csv", 8)
+
+        h = win_stat(pg, t0, 1)
+        tp = win_stat(pg, t0, 2)
+        tm = win_stat(pg, t0, 3)
+        npr = win_stat(pg, t0, 4)
+        pd = win_stat(pdr, t0, 1)
+        gd = win_stat(gdir, t0, 1)
+        fill = win_stat(gst, t0, 2)
+        used = win_stat(gst, t0, 6)
+
+        def series_col(k, skip_frac=3):
+            v = np.array([float(x[k]) for x in ser
+                          if x.get(k, "") not in ("", "nan", "NaN")])
+            return v[len(v) // skip_frac:] if v.size > 3 else np.array([])
+
+        ts = series_col("hs_4sigma_ts_m")
+        hs_std = series_col("hs_4sigma_m")
+        sig = series_col("sig_hs_m")
+        zh13 = series_col("zc_h13_m")
+        apod = series_col("hs_apod_m")
+        zccal = series_col("hs_zc_cal_m")
+
+        lam = lam_p1(hs)
+        r = {
+            "cid": cid, "name": name, "hs": hs, "dir_true": dir_true,
+            "L": L, "L_over_lam": L / lam, "lam_p1": lam,
+            "n_points": int(man.get(base, {}).get("n_points", 0) or 0),
+            "density": (int(man.get(base, {}).get("n_points", 0) or 0) / (L * L)),
+            "hm0_med": float(np.median(h)) if h.size else float("nan"),
+            "hm0_err": (float(np.median(h)) / hs - 1.0) * 100.0 if h.size else float("nan"),
+            "hm0_std": float(np.std(h)) if h.size else float("nan"),
+            "tp_med": float(np.median(tp)) if tp.size else float("nan"),
+            "tp_err": (float(np.median(tp)) - 5.1 * math.sqrt(hs)) if tp.size else float("nan"),
+            "tm_med": float(np.median(tm)) if tm.size else float("nan"),
+            "ts_med": float(np.median(ts)) if ts.size else float("nan"),
+            "ts_err": (float(np.median(ts)) / hs - 1.0) * 100.0 if ts.size else float("nan"),
+            "ss_med": float(np.median(hs_std)) if hs_std.size else float("nan"),
+            "ss_err": (float(np.median(hs_std)) / hs - 1.0) * 100.0 if hs_std.size else float("nan"),
+            "sig_med": float(np.median(sig)) if sig.size else float("nan"),
+            "sig_err": (float(np.median(sig)) / hs - 1.0) * 100.0 if sig.size else float("nan"),
+            "zc13_med": float(np.median(zh13)) if zh13.size else float("nan"),
+            "zc13_err": (float(np.median(zh13)) / hs - 1.0) * 100.0 if zh13.size else float("nan"),
+            "apod_med": float(np.median(apod)) if apod.size else float("nan"),
+            "apod_err": (float(np.median(apod)) / hs - 1.0) * 100.0 if apod.size else float("nan"),
+            "zccal_med": float(np.median(zccal)) if zccal.size else float("nan"),
+            "zccal_err": (float(np.median(zccal)) / hs - 1.0) * 100.0 if zccal.size else float("nan"),
+            "dir_med": float(np.median(pd)) if pd.size else float("nan"),
+            "dir_err": wrap180(float(np.median(pd)) - dir_true) if pd.size else float("nan"),
+            "gdir_err": wrap180(float(np.median(gd)) - (dir_true % 180.0)) if gd.size else float("nan"),
+            "probes_used": float(np.median(npr)) if npr.size else float("nan"),
+            "fill": float(np.median(fill)) if fill.size else float("nan"),
+            "used_pts": float(np.median(used)) if used.size else float("nan"),
+            "n_hm0": int(h.size), "n_dir": int(pd.size), "n_ts": int(ts.size),
+            "n_sig": int(sig.size), "n_zc13": int(zh13.size),
+            "n_apod": int(apod.size), "n_zccal": int(zccal.size),
+        }
+        dp = dual_peak_stats(load_spectrum_frames(f"{EV}/{base}_probe_grid_spectrum.csv"), hs)
+        if dp:
+            r.update(dp)
+        if tim.size:
+            tt = tim[(tim[:, 0] - t0 >= WIN_LO) & (tim[:, 0] - t0 < WIN_HI)]
+            if tt.shape[0] > 3:
+                dt = np.diff(tt[:, 0])
+                dt = dt[(dt > 0) & (dt < 30)]
+                r["analyze_ms"] = float(np.median(tt[:, 1]))
+                r["fps"] = float(1.0 / np.median(dt)) if dt.size else float("nan")
+        rows.append(r)
+    return rows, man
+
+
+METRICS = [
+    ("hm0_err", "集合谱 Hm0"),
+    ("ts_err", "时域 4σ"),
+    ("zc13_err", "ZC H1/3 原始"),
+    ("zccal_err", "ZC H1/3 口径修正"),
+    ("ss_err", "空间 4σ"),
+    ("sig_err", "SIG 2A_sig"),
+    ("apod_err", "孔径反卷积 4σ"),
+    ("tp_wind_err", "风浪峰 Tp1"),
+    ("tp_swell_err", "涌浪峰 Tp2"),
+    ("dir_err", "波向"),
+]
+
+
+def main():
+    prefix = discover_prefix()
+    if not prefix:
+        print("未找到 r27_*_manifest.csv，请用 PREFIX=... 指定")
+        return 1
+    os.makedirs(OUT, exist_ok=True)
+    rows, man = collect(prefix)
+    if not rows:
+        print(f"未找到数据：{EV}/{prefix}_*_series.csv")
+        return 1
+    n_expect = len(CONDS) * len(DOMAINS)
+    print(f"前缀 {prefix}")
+    print(f"读取 {len(rows)} 格 / 预期 {n_expect}")
+
+    keys = ["cid", "name", "hs", "dir_true", "L", "n_points", "density", "L_over_lam", "lam_p1",
+            "hm0_med", "hm0_err", "hm0_std", "tp_med", "tp_err", "tm_med",
+            "ts_med", "ts_err", "ss_med", "ss_err", "sig_med", "sig_err",
+            "zc13_med", "zc13_err", "apod_med", "apod_err", "zccal_med", "zccal_err",
+            "dir_med", "dir_err", "gdir_err", "probes_used", "fill", "used_pts",
+            "n_hm0", "n_dir", "n_ts", "n_sig", "n_zc13", "n_apod", "n_zccal",
+            "tp_wind_med", "tp_wind_err", "tp_wind_iqr", "tp_swell_med", "tp_swell_err",
+            "tp_swell_iqr", "tp_ratio_med", "valley_med", "dual_rate", "tp_n",
+            "analyze_ms", "fps"]
+    with open(f"{OUT}/stats.csv", "w", newline="") as fp:
+        w = csv.DictWriter(fp, fieldnames=keys, extrasaction="ignore")
+        w.writeheader(); w.writerows(rows)
+    json.dump(rows, open(f"{OUT}/stats.json", "w"), indent=1)
+
+    print()
+    print("=" * 92)
+    print("逐格汇总（误差 = 估计/真值 − 1，中位数）")
+    print("=" * 92)
+    hdr = f"{'工况':<10s}{'L':>4s}{'L/λp1':>8s}{'n_pts':>7s}"
+    for k, lab in METRICS:
+        hdr += f"{lab[:9]:>11s}"
+    print(hdr)
+    for cid in sorted(CONDS):
+        for L in DOMAINS:
+            g = [r for r in rows if r["cid"] == cid and r["L"] == L]
+            if not g:
+                continue
+            r = g[0]
+            line = f"{r['name']:<10s}{L:>4d}{r['L_over_lam']:>8.3f}{r['n_points']:>7d}"
+            for k, _ in METRICS:
+                v = r.get(k, float("nan"))
+                line += f"{v:>11.1f}" if np.isfinite(v) else f"{'—':>11s}"
+            print(line)
+
+    # ---------- 域敏感度：工况内固定效应回归 ----------
+    print()
+    print("=" * 92)
+    print("域敏感度（工况内固定效应回归，消除工况间海况偏置）")
+    print("=" * 92)
+    print(f"{'指标':<22s}{'R2.7 斜率':>11s}{'t':>7s}{'n':>4s}  {'判定':<8s}")
+    fe27 = {}
+    for k, lab in METRICS:
+        sl, r2, t, n = fe_regression(rows, k)
+        fe27[k] = {"slope": sl, "r2": r2, "t": t, "n": n,
+                   "significant": bool(np.isfinite(t) and abs(t) > 2.0)}
+        verdict = "显著" if fe27[k]["significant"] else "不显著"
+        if not np.isfinite(sl):
+            print(f"{lab:<22s}{'—':>11s}{'—':>7s}{n:>4d}  {'无数据':<8s}")
+        else:
+            print(f"{lab:<22s}{sl:>+11.3f}{t:>+7.1f}{n:>4d}  {verdict:<8s}")
+    json.dump(fe27, open(f"{OUT}/fe_regression.json", "w"), indent=1)
+
+    # ---------- 与 R2.6 孔径理论判据对照 ----------
+    print()
+    print("=" * 92)
+    print("空间类估计量：实测 vs 第 2.6 轮零参数孔径理论（外推到 L/λp1≈0.074）")
+    print("=" * 92)
+    g = sorted([r for r in rows if np.isfinite(r.get("ss_err", np.nan))],
+               key=lambda r: r["L_over_lam"])
+    print(f"{'L/λp1':>8s}{'实测空间4σ%':>13s}{'理论(双分量)%':>15s}{'孔径反卷积后%':>15s}{'格':>14s}")
+    for r in g:
+        th = spatial_suppression(r["L_over_lam"])
+        ap = r.get("apod_err", float("nan"))
+        print(f"{r['L_over_lam']:>8.3f}{r['ss_err']:>+13.1f}{th:>+15.1f}"
+              f"{(ap if np.isfinite(ap) else float('nan')):>+15.1f}   {r['name']:<8s}L={r['L']}")
+    if g:
+        x = np.array([r["L_over_lam"] for r in g])
+        y = np.array([r["ss_err"] for r in g])
+        yp = np.array([spatial_suppression(v) for v in x])
+        r2 = 1 - ((y - yp) ** 2).sum() / ((y - y.mean()) ** 2).sum() if y.std() > 0 else float("nan")
+        print(f"  理论曲线 R² = {r2:.3f}（零参数，含外推段）")
+
+    # ---------- 图 1：精度 vs L/λp1（时间类 vs 空间类）----------
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5))
+    cmap = plt.get_cmap("viridis")
+    for ax, group, title in (
+        (axes[0], [("hm0_err", "集合谱 Hm0"), ("ts_err", "时域 4σ"),
+                   ("zccal_err", "ZC H1/3 口径修正")], "时间类：应与域尺寸无关"),
+        (axes[1], [("ss_err", "空间 4σ 原始"), ("sig_err", "SIG 原始"),
+                   ("apod_err", "孔径反卷积修正")], "空间类：原始 vs 修正"),
+        (axes[2], [("tp_wind_err", "风浪峰 Tp1"), ("tp_swell_err", "涌浪峰 Tp2"),
+                   ("dir_err", "波向 (°)")], "谱峰与波向：局部相位类"),
+    ):
+        for i, cid in enumerate(sorted(CONDS)):
+            gg = sorted([r for r in rows if r["cid"] == cid], key=lambda r: r["L_over_lam"])
+            if not gg:
+                continue
+            for k, lab in group:
+                y = [r.get(k, np.nan) for r in gg]
+                if not any(np.isfinite(v) for v in y):
+                    continue
+                ax.plot([r["L_over_lam"] for r in gg], y, "o-", ms=4, lw=1.1,
+                        color=cmap(i / 6.0), alpha=0.85,
+                        label=f"{CONDS[cid][0]} {lab}" if k == group[0][0] else None)
+        xm = np.linspace(0.06, 1.1, 200)
+        if ax is axes[1]:
+            ax.plot(xm, [spatial_suppression_1c(v) for v in xm], "k--", lw=1.4,
+                    label="零参理论(单分量)")
+            ax.plot(xm, [spatial_suppression(v) for v in xm], "k:", lw=1.4,
+                    label="零参理论(双分量)")
+        ax.axhline(0, color="k", lw=0.9, alpha=0.5)
+        ax.axhline(10, color="r", ls="--", lw=0.9, alpha=0.6)
+        ax.axhline(-10, color="r", ls="--", lw=0.9, alpha=0.6)
+        ax.set_xlabel("L / λp1"); ax.set_ylabel("误差 (%)")
+        ax.set_title(title); ax.grid(alpha=0.3)
+        ax.legend(fontsize=5.5, ncol=2, loc="lower left")
+    fig.suptitle("第 2.7 轮 拟合域极缩（L=20/12 m，A→C 跨机 UDP，探针半径 1.5 m）")
+    fig.tight_layout(); fig.savefig(f"{OUT}/r27_acc_vs_ratio.png", dpi=130); plt.close(fig)
+
+    # ---------- 图 2：双峰周期与探针健康度 ----------
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5))
+    for i, cid in enumerate(sorted(CONDS)):
+        gg = sorted([r for r in rows if r["cid"] == cid], key=lambda r: r["L"])
+        if not gg or not np.isfinite(gg[0].get("tp_wind_med", np.nan)):
+            continue
+        tp1n, tp2n = nominal_tp(gg[0]["hs"])
+        axes[0].plot([r["L"] for r in gg], [r["tp_wind_med"] for r in gg], "o-", ms=5,
+                     lw=1.3, color=cmap(i / 6.0), label=f"{gg[0]['name']} Tp1")
+        axes[1].plot([r["L"] for r in gg], [r["tp_swell_med"] for r in gg], "s-", ms=5,
+                     lw=1.3, color=cmap(i / 6.0), label=f"{gg[0]['name']} Tp2")
+        axes[1].plot([r["L"] for r in gg], [tp2n] * len(gg), "k:", lw=1.0, alpha=0.5)
+        axes[0].plot([r["L"] for r in gg], [tp1n] * len(gg), "k:", lw=1.0, alpha=0.5)
+    axes[2].plot([r["L_over_lam"] for r in rows], [r.get("probes_used", np.nan) for r in rows],
+                 "o", ms=4, color="tab:blue", label="有效探针数")
+    axes[2].axhline(144, color="r", ls="--", lw=1.0, label="满格 144")
+    ax3b = axes[2].twinx()
+    ax3b.plot([r["L_over_lam"] for r in rows], [r.get("used_pts", np.nan) for r in rows],
+              "s", ms=4, color="tab:orange", alpha=0.7, label="网格有效点数")
+    ax3b.set_ylabel("网格有效点数", color="tab:orange")
+    axes[0].set_ylabel("风浪峰 Tp1 (s)"); axes[0].set_title("风浪峰周期（虚线=名义值）")
+    axes[1].set_ylabel("涌浪峰 Tp2 (s)"); axes[1].set_title("涌浪峰周期（虚线=名义 2·Tp1）")
+    axes[2].set_ylabel("有效探针数", color="tab:blue")
+    axes[2].set_title("探针健康度（半径 1.5 m, 12×12）")
+    for ax_ in axes:
+        ax_.set_xlabel("拟合域边长 L (m)" if ax_ is not axes[2] else "L / λp1")
+        ax_.grid(alpha=0.3)
+        if ax_ is not axes[2]:
+            ax_.invert_xaxis()
+    axes[0].legend(fontsize=5.5, ncol=2); axes[1].legend(fontsize=5.5, ncol=2)
+    fig.suptitle("第 2.7 轮 双峰谱峰周期与探针健康度")
+    fig.tight_layout(); fig.savefig(f"{OUT}/r27_dual_peak_health.png", dpi=130); plt.close(fig)
+
+    # ---------- 图 3：L=20 vs L=12 各估计量箱线 ----------
+    fig, ax = plt.subplots(figsize=(12, 5.5))
+    labels, data = [], []
+    for k, lab in METRICS:
+        v = np.array([r[k] for r in rows if np.isfinite(r.get(k, np.nan))])
+        if v.size:
+            labels.append(lab); data.append(v)
+    if data:
+        bp = ax.boxplot(data, labels=labels, patch_artist=True, showfliers=True)
+        for i, b in enumerate(bp["boxes"]):
+            b.set_facecolor(cmap(i / max(1, len(data) - 1)))
+            b.set_alpha(0.6)
+        for i, v in enumerate(data):
+            ax.text(i + 1, np.median(v), f" {np.median(v):+.1f}%", va="center", fontsize=7.5)
+        ax.axhline(0, color="k", lw=0.9)
+        ax.axhline(10, color="r", ls="--", lw=1.0)
+        ax.axhline(-10, color="r", ls="--", lw=1.0)
+        plt.setp(ax.get_xticklabels(), rotation=25, ha="right", fontsize=8)
+        ax.set_ylabel("误差 (%)"); ax.grid(alpha=0.3, axis="y")
+        ax.set_title("第 2.7 轮 各估计量误差分布（L=20/12 m 共 14 格）")
+        fig.tight_layout(); fig.savefig(f"{OUT}/r27_estimator_box.png", dpi=130)
+    plt.close(fig)
+
+    # ---------- 双峰周期量化上限 ----------
+    qb = {}
+    for cid in sorted(CONDS):
+        hs = CONDS[cid][1]
+        if hs not in qb:
+            qb[hs] = quantization_bound(hs)
+    json.dump({str(k): v for k, v in qb.items()},
+              open(f"{OUT}/tp_quantization.json", "w"), indent=1)
+    A = rows
+    print()
+    print("双峰周期（14 格）")
+    for k, lab in (("tp_wind_err", "风浪峰 Tp1"), ("tp_swell_err", "涌浪峰 Tp2")):
+        v = np.array([abs(r[k]) for r in A if np.isfinite(r.get(k, np.nan))])
+        if v.size:
+            print(f"  {lab}：|误差| 中位 {np.median(v):.2f}%  p90 {np.percentile(v, 90):.2f}%  "
+                  f"≤5% 占 {100*np.mean(v <= 5):.0f}%  ≤10% 占 {100*np.mean(v <= 10):.0f}%  (n={v.size})")
+    v = [r.get("dual_rate", np.nan) for r in A if np.isfinite(r.get("dual_rate", np.nan))]
+    if v:
+        print(f"  逐帧双峰检出率：中位 {np.median(v):.2f}")
+
+    print()
+    print(f"输出目录: {OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+{
+ "frame_rate_hs1.0": 2.6308254698637388,
+ "frame_interval_ms_hs1.0": 380.1088333129883,
+ "frame_rate_hs2.0": 1.7364885397579028,
+ "frame_interval_ms_hs2.0": 575.8748054504395,
+ "frame_rate_hs3.0": 1.7284434648535123,
+ "frame_interval_ms_hs3.0": 578.5552263259888,
+ "analyze_ms_median": 22.588233947753906,
+ "total_ms_median": 22.60398769378662,
+ "n_frames": 18690,
+ "fill_ratio_median": 0.13372802734375,
+ "used_points_median": 2114.0,
+ "total_points_median": 2203.0
+}
