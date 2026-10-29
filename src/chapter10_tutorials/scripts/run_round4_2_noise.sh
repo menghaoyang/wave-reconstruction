@@ -11,14 +11,17 @@
 #   - 12 格 = K∈{0,4,12,24} × 模式{uniform,surface} × 过滤 F0-F3（head-K 注入，seed 2028）
 #   - gen 侧：noise_* 透传 + UDP 5020/5021（Fix Round 1：5000/5001 与 5010/5011 均已被
 #     sp 双实例 r52ac1_h40/r52ac2_h05 占用，长峰 R4.2 改用 5020/5021，可环境变量覆盖）
-#   - eval 侧：六开关过滤消融（ftag_args）+ 探针/自适应/缓冲参数；master 仍 11399
+#   - eval 侧：六开关过滤消融（ftag_args）+ 探针/自适应/缓冲参数；Fix Round 2 起 eval
+#     挂独立 master 11499（gen 独立 master 11399），与 sp 默认 master 11311 图隔离
 #   - DRYRUN=1 只打印每格参数串，无任何副作用（不 roscore/pkill/写盘）
 #
 # 安全红线（同 R2.9/2.10/3.x）：
 #   - pkill 一律带 [w] 首字符防自匹配
 #   - pkill 按工作空间路径/csv_prefix 作用域化，绝不跨工作空间匹配（sp 双实例并行运行中）
 #   - 只按 launch 文件名定位本实例
-#   - 绝不 pkill -f rosmaster（只清 11399 端口的实例 master）
+#   - 绝不 pkill -f rosmaster（只按端口级模式清本脚本拉起的 11399/11499 实例 master）
+#   - Fix Round 2：eval 独立 master :11499、gen 独立 master :11399、UDP 5020/5021；
+#     sp 双实例 master 实测 c1=-p 11311、c2=-p 11411——绝不跨工作空间杀进程、绝不碰 11311/11411
 # =====================================================================
 set -uo pipefail
 
@@ -32,6 +35,9 @@ GEN_LAUNCH=wave_gen_local_r210.launch
 # 占用，长峰 R4.2 使用 5020/5021；再冲突时用环境变量改口
 UDP_CLOUD_PORT="${UDP_CLOUD_PORT:-5020}"
 UDP_PARAMS_PORT="${UDP_PARAMS_PORT:-5021}"
+# R4.2 Fix Round 2：eval 独立 master（:11499）——避免与默认 11311 上运行的 sp 并行栈
+# 同名节点互顶 / rosparam 在线互改；gen 侧独立 master 见 GEN_MASTER_PORT=11399
+EVAL_MASTER_PORT="${EVAL_MASTER_PORT:-11499}"
 
 # 每格时序（与 R2.9/2.10 相同：滑窗 300 s 是硬成本）
 CONVERGE="${CONVERGE:-300}"
@@ -137,6 +143,7 @@ CUR_PREFIX=""
 CUR_CELL=""
 C_LAUNCH_PID=""
 G_LAUNCH_PID=""
+E_MASTER_PID=""
 SNAP_PID=""
 G_STARTED=0
 CSV_PIDS=""
@@ -149,6 +156,8 @@ cleanup() {
   stop_csv_recorders
   [ -n "$C_LAUNCH_PID" ] && kill -9 "$C_LAUNCH_PID" 2>/dev/null
   [ -n "$G_LAUNCH_PID" ] && kill -9 "$G_LAUNCH_PID" 2>/dev/null
+  # R4.2 Fix Round 2：eval 独立 master 按已记录 PID 回收（与上方 launch 同款 kill -9）
+  [ -n "$E_MASTER_PID" ] && kill -9 "$E_MASTER_PID" 2>/dev/null
   # R4.2 Fix Round 1：全部作用域化——eval roslaunch 按本实例 csv_prefix 前缀匹配，
   # 节点按本工作空间全路径匹配；sp 双实例（r52ac1/r52ac2 前缀 + 另一工作空间路径）均不命中
   pkill -9 -f "[w]ave_udp_eval.launch.*csv_prefix:=${PREFIX_BASE}" 2>/dev/null
@@ -159,9 +168,11 @@ cleanup() {
   if [ "$G_STARTED" = "1" ]; then
     stop_generator
   fi
-  # 只清本实例的 11399 master（绝不碰默认 master）
+  # 只清本脚本的 11399/11499 实例 master（端口级作用域；绝不碰 sp 的 11311/11411）
   pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
   pkill -9 -f "[r]oscore -p $GEN_MASTER_PORT" 2>/dev/null
+  pkill -9 -f "[r]osmaster --core -p $EVAL_MASTER_PORT" 2>/dev/null
+  pkill -9 -f "[r]oscore -p $EVAL_MASTER_PORT" 2>/dev/null
   sleep 2
   # R4.2 Fix：残留计数同样按本工作空间路径作用域（否则会把并行实例误计入）
   echo "[cleanup] 残留: $(pgrep -cf '/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_(reconstruction|pointcloud_udp_receiver|irregular_publisher_portable)' || echo 0)"
@@ -219,40 +230,75 @@ check_generator_alive() {
   [ -n "$G_LAUNCH_PID" ] && kill -0 "$G_LAUNCH_PID" 2>/dev/null
 }
 
-# ---------- C 机重建栈（默认 master，c9 口径固定 9m 拟合窗） ----------
+# ---------- master 管理（Fix Round 2：gen=11399 / eval=11499 双独立，绝不碰 11311/11411） ----------
 ensure_rosmaster() {
-  if ! pgrep -f "[r]osmaster --core" >/dev/null 2>&1; then
-    echo "[init] 启动 C 机默认 rosmaster..."
-    nohup roscore > /tmp/roscore_r31.log 2>&1 &
-    sleep 6
+  # 端口判定（原 pgrep [r]osmaster --core 无端口作用域，会把 sp 的 11311/11411 master
+  # 误判为本线 master）；被占=已有本线实例，语义=跳过启动直接复用
+  if ss -ltn 2>/dev/null | grep -q ":$GEN_MASTER_PORT "; then
+    echo "[init] gen master :$GEN_MASTER_PORT 已在（复用既有实例）"
+    return 0
   fi
+  echo "[init] 启动 gen master（:$GEN_MASTER_PORT）..."
+  nohup roscore -p "$GEN_MASTER_PORT" > /tmp/roscore_r42_gen.log 2>&1 &
+  sleep 6
 }
+
+ensure_eval_master() {
+  # eval 独立 master：端口被占=未知进程/既有实例——绝不抢杀，直接 ABORT
+  if ss -ltn 2>/dev/null | grep -q ":$EVAL_MASTER_PORT "; then
+    echo "[ABORT] 端口 $EVAL_MASTER_PORT 已被占用；本脚本不抢端口，请处理占用者或改 EVAL_MASTER_PORT" >&2
+    exit 1
+  fi
+  echo "[init] 启动 eval 独立 master（:$EVAL_MASTER_PORT）..."
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" \
+    nohup roscore -p "$EVAL_MASTER_PORT" > "/tmp/${PREFIX_BASE}_evalmaster.log" 2>&1 &
+  E_MASTER_PID=$!
+  # 就绪等待：sleep 循环 + ss 复查，最多 ~10 s
+  local n=0
+  while [ "$n" -lt 10 ]; do
+    if ss -ltn 2>/dev/null | grep -q ":$EVAL_MASTER_PORT "; then
+      echo "[init] eval master 就绪（PID $E_MASTER_PID）"
+      return 0
+    fi
+    sleep 1
+    n=$((n + 1))
+  done
+  echo "[ABORT] eval master :$EVAL_MASTER_PORT 启动超时（log=/tmp/${PREFIX_BASE}_evalmaster.log）" >&2
+  exit 1
+}
+
+# ---------- C 机重建栈（eval 独立 master :11499，c9 口径固定 9m 拟合窗） ----------
 
 start_c_stack() {
   local prefix="$1"
   cd "$TUT" || return 1
   . "$ROOT/devel/setup.bash" 2>/dev/null
+  # R4.2 Fix Round 2：以下 rosparam 全部挂 eval 独立 master（:11499）——原来落在默认
+  # 11311 上，会在线改写 sp 并行栈的同名运行参数（隔离缺口）
   # R3.4：点饥饿极限——点数门降至 1/1（用户指令；默认 30/15 会把稀疏帧全拒）
-  rosparam set /livox_wave_processor/min_points 1
-  rosparam set /livox_wave_processor/min_points_soft 1
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/min_points 1
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/min_points_soft 1
   # R3.4：潮位点门 50→1（直接改 wave_reconstruction.launch）+ 空间 SIG 探针点门 6→1
   # 多帧积累已从代码删除（每帧直接处理；潮位/梯度/空间SIG 本就时间窗累积）
-  rosparam set /livox_wave_processor/tide_min_points 1
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/tide_min_points 1
   # R3.6：lse_spectrum 谱窗 120→300 s（用户指令：长窗降低 df、提高 Hm0/Tp 谱分辨率）
-  rosparam set /livox_wave_processor/lse_spec_window_sec 300.0
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/lse_spec_window_sec 300.0
   # R3.7：自适应双带边界 + 分带值发布（spec 2026-10-23-round37-adaptive-band）
-  rosparam set /livox_wave_processor/lse_spec_band_adaptive true
-  rosparam set /livox_wave_processor/lse_spec_tp_ratio 2.0
-  rosparam set /livox_wave_processor/lse_spec_band_halfwidth 1.35
-  rosparam set /livox_wave_processor/sig_probe_min_points 1
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/lse_spec_band_adaptive true
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/lse_spec_tp_ratio 2.0
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/lse_spec_band_halfwidth 1.35
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" rosparam set /livox_wave_processor/sig_probe_min_points 1
   # R4.2：过滤六开关由 ftag_args 按格显式传入；探针省略 centers=自动 3×3 网格
-  setsid roslaunch chapter10_tutorials wave_udp_eval.launch \
+  # Fix Round 2：eval 栈挂独立 master（:11499），与 sp 默认图（11311）隔离；
+  # 续行符单 \（Round 1 误写 \\，语义=字面 \ 尾参+命令终止，eval 栈必然启动失败）
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" \
+    setsid roslaunch chapter10_tutorials wave_udp_eval.launch \
     csv_prefix:="$prefix" \
     x_min:="-3.0" x_max:="3.0" y_min:="-3.0" y_max:="3.0" \
     zc_probe_radii:="$PROBE_R" \
     zc_probe_min_points:=1 dir_lse_buf_max:=250000 \
     zc_probe_adaptive_enable:="$ADAPTIVE" \
-    udp_cloud_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" \\
+    udp_cloud_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" \
     rviz_enable:=false foxglove_enable:=false \
     hs_apod_enable:="$LEGACY_ENABLE" zc_h13_cal_enable:="$LEGACY_ENABLE" \
     $(ftag_args "$(cell_ftag "$CUR_CELL")") \
@@ -285,7 +331,10 @@ start_csv_recorders() {
     "box_diag:/wave/probe_box_diag" \
     "params_gen:/wave/summary_gen" ; do
     name="${spec%%:*}"; topic="${spec#*:}"
-    rostopic echo -p "$topic" > "$OUT/${prefix}_${name}.csv" 2>/dev/null &
+    # Fix Round 2：记录器挂 eval 独立 master（:11499）——录本实例图的话题；
+    # 原来经默认 11311 解析，会录到 sp 图的话题或录空
+    ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" \
+      rostopic echo -p "$topic" > "$OUT/${prefix}_${name}.csv" 2>/dev/null &
     CSV_PIDS="$CSV_PIDS $!"
   done
 }
@@ -308,7 +357,9 @@ start_snapshot() {
     *" $CUR_CELL "*) ;;
     *) return 0 ;;
   esac
-  nohup python3 -u "$TUT/scripts/snapshot_cloud_r210.py" \
+  # Fix Round 2：快照脚本是 rospy Subscriber，同样挂 eval 独立 master（:11499）
+  ROS_MASTER_URI="http://localhost:${EVAL_MASTER_PORT}" \
+    nohup python3 -u "$TUT/scripts/snapshot_cloud_r210.py" \
     --out "$OUT/${prefix}_snaps" --period 10 --max 45 \
     > "/tmp/${prefix}_snap.log" 2>&1 &
   SNAP_PID=$!
@@ -358,6 +409,7 @@ main() {
 
   # DRYRUN：只打印每格参数串，零副作用（不 roscore/pkill/写盘）
   if [ "$DRYRUN" = "1" ]; then
+    echo "[dryrun] 零副作用模式：不启动 gen master(:$GEN_MASTER_PORT)/eval master(:$EVAL_MASTER_PORT)、不 pkill、不写盘"
     local cell k mode ftag
     for cell in $CELLS; do
       k="$(cell_k "$cell")"; mode="$(cell_mode "$cell")"; ftag="$(cell_ftag "$cell")"
@@ -372,6 +424,7 @@ main() {
   echo "================================================================"
   echo " 前缀基名 : $PREFIX_BASE"
   echo " 生成端   : 本机 $GEN_LAUNCH（独立 master :$GEN_MASTER_PORT，UDP 回环 ${UDP_CLOUD_PORT}/${UDP_PARAMS_PORT}）"
+  echo " 重建端   : wave_udp_eval（eval 独立 master :$EVAL_MASTER_PORT，与 sp 默认 master 11311 图隔离）"
   echo " 探针     : 3×3 自动网格 r=${PROBE_R} m（省略 centers 即自动），min_points=1，buf_max=250000"
   echo " 每格     : 收敛 ${CONVERGE}s + 测量 ${MEASURE}s + 收尾 ${TAIL}s"
   echo " 口径     : Hs=${COND_HS} m 固定，dir=${COND_DIR}°，$N_PTS 点/帧，噪点 K×模式×过滤 F0-F3"
@@ -387,13 +440,15 @@ main() {
     fi
   done
   # 11399：沿袭既有清理——模式含 `-p $GEN_MASTER_PORT`，只命中本线实例 master
-  # （并行栈用默认 master 11311，cmdline 不含 -p 11399，不可能被匹配）
+  # （Fix Round 2 如实描述：sp 双实例 master 实测 c1=-p 11311、c2=-p 11411；本脚本
+  #   gen=11399、eval=11499，均不与 sp 冲突，端口级模式不可能匹配 sp master）
   if ss -ltn 2>/dev/null | grep -q ":$GEN_MASTER_PORT "; then
     echo "[提示] 端口 $GEN_MASTER_PORT 已被占用（可能残留实例 master），先清理"
     pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
     sleep 1
   fi
   ensure_rosmaster
+  ensure_eval_master
 
   echo "idx,cell,n_random,n_wander,nominal_left,hs,dir,prefix,converge_sec,measure_sec,noise_k,noise_mode,filter_tag" > "$MANIFEST"
 
@@ -507,6 +562,9 @@ if [ "$DRYRUN" != "1" ]; then
   # PID/进程组回收，此处仅按本工作空间全路径兜底清理生成器节点
   pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_irregular_publisher_portable.py" 2>/dev/null
   pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
+  # Fix Round 2：超时强清同样按端口回收 eval 独立 master（不伤 11311/11411）
+  pkill -9 -f "[r]osmaster --core -p $EVAL_MASTER_PORT" 2>/dev/null
+  pkill -9 -f "[r]oscore -p $EVAL_MASTER_PORT" 2>/dev/null
 ) &
 WATCHDOG_PID=$!
 trap cleanup EXIT INT TERM HUP
