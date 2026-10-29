@@ -629,6 +629,12 @@ def _update_running_median(history: deque, value: float, window: int) -> float:
 	return float(np.median(vals))
 
 
+def _should_persist_auto_centers(n_centers: int, n_points: int) -> bool:
+	"""R4.1 修复：稀疏首帧（n_points<8）使网格退化为单中位探针，此时不持久化，
+	待点数充足的一帧再建网格并持久化（防整轮卡死单探针；r51sp 事故）。"""
+	return bool(int(n_centers) >= 2 or int(n_points) >= 8)
+
+
 def _build_auto_probe_centers(
         x: np.ndarray, y: np.ndarray, nx: int = 7, ny: int = 7,
         partition: str = "grid",
@@ -996,9 +1002,21 @@ def update_and_publish_zero_crossing(
 			centers = auto_centers
 		else:
 			centers, _probe_boxes = _build_auto_probe_centers(x, y, zc_probe_grid_nx, zc_probe_grid_ny, partition=zc_probe_partition)
+			# R4.1 插桩：运行时直证网格构建结果（x 点数 / nx,ny / centers 数与首末行）
+			import rospy as _rp2
+			_rp2.loginfo_throttle(
+				20.0,
+				"[PROBECK2] x=%d nx=%d ny=%d partition=%s built=%d first=%s last=%s",
+				int(x.size), int(zc_probe_grid_nx), int(zc_probe_grid_ny),
+				str(zc_probe_partition), int(centers.shape[0]),
+				np.array2string(centers[0]) if centers.shape[0] else "[]",
+				np.array2string(centers[-1]) if centers.shape[0] else "[]")
 			if centers.size <= 0:
 				centers = np.array([[float(np.median(x)), float(np.median(y))]], dtype=float)
-		if isinstance(zc_series, dict):
+		# R4.1 修复：首帧稀疏点（x.size<8）时 _build_auto_probe_centers 会退化
+		# 为单中位探针，无条件持久化会让整轮实验卡死在单探针。
+		# 稀疏帧不持久化，待点数充足的一帧再建网格并持久化。
+		if isinstance(zc_series, dict) and _should_persist_auto_centers(centers.shape[0], int(x.size)):
 			zc_series["auto_centers"] = centers.tolist()
 			if _probe_boxes is not None:
 				zc_series["probe_boxes"] = np.asarray(_probe_boxes, dtype=float).tolist()
@@ -1227,7 +1245,11 @@ def update_and_publish_zero_crossing(
 	else:
 		min_waves = base_min_waves
 
-	probe_metrics = [m for m in probe_metrics_all if int(m["n_waves"]) >= int(min_waves)]
+	# R4.1：去掉 min_waves 过滤（门 C 去限制）——6×6 稀疏采样（36 点/帧、
+	# 每圆 1~3 点）下有效波密度仅为满窗假设的 38%，自适应 min_waves(19~21)
+	# 永真阻断 params_zc/params_hs_ts/probe_dir 三路发布（ZCGATE 实证）。
+	# 低波数探针的稳健性由融合层（中值/截尾均值）承担；min_waves 保留为诊断量。
+	probe_metrics = list(probe_metrics_all)
 	if not probe_metrics:
 		if isinstance(zc_series, dict):
 			zc_series["valid_probe_count"] = 0
