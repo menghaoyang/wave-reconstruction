@@ -145,7 +145,7 @@ catkin_ws 停在 v1.0.0，不含 sp 侧 R4.1 改动。需移植：
 
 资源评估：两套 10 Hz numpy 生成器 + 两套测量栈负载轻；双实例**错峰启动**（避免同时 roslaunch 启动风暴加剧 master 瞬断，R3.13 教训，短峰副本已有 get_param 容错）。
 
-**绑定分配（2026-10-29 用户确认双实例并行；R4.2 落地）**：长峰 R4.2 = **UDP 5010(点云)/5011(参数)**——gen 传 `udp_port:=5010 udp_params_port:=5011`（`wave_gen_local_r210.launch` 已有 arg），eval 侧 `wave_udp_eval.launch` 新增 `udp_cloud_port/udp_params_port` arg 透传至 `wave_udp_receiver.launch`（后者 arg 已有）；短峰 sp = 默认 5000/5001（脚本不动）。R4.2 编排为单实例运行（11399），本分配保证 sp 线随时并行不混流。
+**绑定分配（2026-10-29 用户确认双实例并行；R4.2 落地；现场审计后修订）**：长峰 R4.2 = **UDP 5020(点云)/5021(参数) + eval 独立 master 11499**（初定 5010/5011 已被 sp 第二并行实例 r52ac2 占用；默认 master 11311 上有 sp r52ac1 栈，eval 必须独立图防同名顶掉）——gen 传 `udp_port:=5020 udp_params_port:=5021`（`wave_gen_local_r210.launch` 已有 arg），eval 侧 `wave_udp_eval.launch` 新增 `udp_cloud_port/udp_params_port` arg 透传至 `wave_udp_receiver.launch`（后者 arg 已有）；gen master 11399 不变。短峰 sp = 5000/5001（r52ac1）与 5010/5011（r52ac2），脚本不动。编排脚本 pkill/pgrep 全部作用域化（catkin_ws 全路径 / csv_prefix 前缀），绝不跨工作空间匹配；端口被占预检 ABORT 不抢。R4.2 编排为单实例运行，本分配保证与 sp 双实例三栈并行互不干扰。
 
 ## 8. 交付清单
 

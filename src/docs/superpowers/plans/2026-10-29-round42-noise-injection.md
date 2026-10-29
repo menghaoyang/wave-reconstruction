@@ -17,7 +17,7 @@
 - 剂量 K∈{4,12,24}（36 点/帧）；噪声点固定在帧数组**头部前 K 个**（注入在背波面剔除后、旋转前）
 - 每格 300 s 收敛 + 300 s 测量 + 40 s 尾时隙；数据前缀 **r52_**
 - roslaunch **不支持 `arg:=""` 空赋值**（静默回退默认）——脚本对 `zc_probe_centers` 只能省略不能传空
-- **UDP 端口对（双实例并行，用户硬性要求）**：长峰 R4.2 = **5010(点云)/5011(参数)**；短峰 sp 保持默认 5000/5001。gen launch 传 `udp_port:=5010 udp_params_port:=5011`（arg 已有，L44-46）；eval 侧新增 arg 透传至 `wave_udp_receiver.launch`（其 `cloud_port/params_port` arg 已有，L17-18）
+- **UDP 端口对（双实例并行，用户硬性要求；2026-10-29 现场修订）**：长峰 R4.2 = **5020(点云)/5021(参数)**（初定 5010/5011 已被 sp 第二并行实例占用，现场审计后改口）；**eval 栈独立 master 11499**（默认 11311 上有 sp 并行栈，同名节点会被顶掉）；gen master 11399 不变。短峰 sp 保持 5000/5001 与 5010/5011。脚本内 pkill/pgrep 全部作用域化（工作空间全路径 / csv_prefix 前缀），绝不跨工作空间匹配
 - 测试遵循仓库惯例：`scripts/verify_r42_*.py`（纯 python3 断言，可无 master 运行）+ `python3 -m py_compile` + `bash -n` + DRYRUN
 - 注释中文、文件 UTF-8；提交按任务分批
 
