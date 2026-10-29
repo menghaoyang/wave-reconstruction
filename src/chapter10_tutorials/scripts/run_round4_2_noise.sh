@@ -117,7 +117,7 @@ ftag_args() {
     F0) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=false sor_enable:=false mcf_enable:=false" ;;
     F1) echo "prefilter_enable:=true prefilter_mad_enable:=true ror_enable:=true temporal_enable:=true sor_enable:=true mcf_enable:=true" ;;
     F2) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=true sor_enable:=false mcf_enable:=false" ;;
-    F3) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=false sor_enable:=true mcf_enable:=false" ;;
+    F3) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=true temporal_enable:=false sor_enable:=true mcf_enable:=false" ;;
     *) echo "prefilter_enable:=true prefilter_mad_enable:=true ror_enable:=true temporal_enable:=true sor_enable:=true mcf_enable:=true" ;;
   esac
 }
