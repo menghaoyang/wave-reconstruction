@@ -13,8 +13,8 @@
 
 输出（--out 目录下）：
 - <prefix>_layers_delta.csv    噪点格 vs 干净格逐 (节点,层) delta 与 survival_ratio=delta/K（K=0 留空）
-- <prefix>_denoise_summary.csv 每格双口径精度 + 真值参考列 hs_realized=名义×(1−0.148)
-                               （长峰 −14.8% 实现偏差恒定口径）
+- <prefix>_denoise_summary.csv 每格双口径精度 + 真值参考列 hs_realized=名义×自举因子
+                               （clean F0 格实测/名义；无数据回退 1−0.148）
 - <prefix>_noise_curves.png    剂量曲线（x=K，y=lse Hm0 相对 hs_realized 误差%，
                                按 过滤tag/噪点模式 分线；--no-plot 或 matplotlib 不可用时跳过）
 
@@ -199,7 +199,8 @@ def build_summary(manifest, out_dir, prefix):
     """每格双口径精度 summary，写 <prefix>_denoise_summary.csv，返回行 list[dict]。
 
     lse_spectrum 末行 dc 10 值 + probe_grid 末行 dc 5 值；
-    真值参考列 hs_realized = manifest hs 名义值 × (1−0.148)；
+    真值参考列 hs_realized = manifest hs 名义值 × 自举因子（fix5：clean F0 格
+    实测/名义，长峰实测 ≈1.02；0.852 为 sp 短峰 cos² 特有不跨线）；
     另附 lse_hm0_err_pct = (lse_hm0 − hs_realized)/hs_realized × 100 供剂量曲线与报告直读。
     """
     rows = []
