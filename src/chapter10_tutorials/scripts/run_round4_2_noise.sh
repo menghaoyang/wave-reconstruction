@@ -550,7 +550,8 @@ stop_c_stack() {
 }
 
 N_CELLS=$(echo $CELLS | wc -w)
-WATCHDOG_SEC=$(( N_CELLS * SLOT_SEC + 900 ))
+# R4.2 fix3：预算含每格 90s 预热与余量（12 格实测 8580s 不足，B2 测量窗被截断）
+WATCHDOG_SEC=$(( N_CELLS * (SLOT_SEC + 90) + 1800 ))
 if [ "$DRYRUN" != "1" ]; then
 (
   sleep "$WATCHDOG_SEC"
