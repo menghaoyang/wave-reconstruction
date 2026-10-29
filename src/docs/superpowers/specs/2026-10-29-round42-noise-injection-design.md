@@ -143,7 +143,9 @@ catkin_ws 停在 v1.0.0，不含 sp 侧 R4.1 改动。需移植：
 2. **UDP 端口对错开（须显式配置）**：生成端 `~udp_target_port`（默认 5000）/`~udp_params_port`（默认 5001），接收端 `~cloud_port`/`~params_port`。两空间默认值相同，并行时必须错开（如长峰 5000/5001、短峰 5010/5011），否则两路点云在接收端混流。参数已齐备，仅改编排脚本传参。
 3. **数据天然不同**：长峰 dir_spread=0（纯长峰 ISSC），短峰副本 cos² 方向扩展，各自 launch 独立配置。
 
-资源评估：两套 10 Hz numpy 生成器 + 两套测量栈负载轻；双实例**错峰启动**（避免同时 roslaunch 启动风暴加剧 master 瞬断，R3.13 教训，短峰副本已有 get_param 容错）。R4.2 本轮编排仍为单实例运行（11399），§7 结论供后续并行实验引用。
+资源评估：两套 10 Hz numpy 生成器 + 两套测量栈负载轻；双实例**错峰启动**（避免同时 roslaunch 启动风暴加剧 master 瞬断，R3.13 教训，短峰副本已有 get_param 容错）。
+
+**绑定分配（2026-10-29 用户确认双实例并行；R4.2 落地）**：长峰 R4.2 = **UDP 5010(点云)/5011(参数)**——gen 传 `udp_port:=5010 udp_params_port:=5011`（`wave_gen_local_r210.launch` 已有 arg），eval 侧 `wave_udp_eval.launch` 新增 `udp_cloud_port/udp_params_port` arg 透传至 `wave_udp_receiver.launch`（后者 arg 已有）；短峰 sp = 默认 5000/5001（脚本不动）。R4.2 编排为单实例运行（11399），本分配保证 sp 线随时并行不混流。
 
 ## 8. 交付清单
 

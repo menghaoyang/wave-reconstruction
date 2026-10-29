@@ -17,6 +17,7 @@
 - 剂量 K∈{4,12,24}（36 点/帧）；噪声点固定在帧数组**头部前 K 个**（注入在背波面剔除后、旋转前）
 - 每格 300 s 收敛 + 300 s 测量 + 40 s 尾时隙；数据前缀 **r52_**
 - roslaunch **不支持 `arg:=""` 空赋值**（静默回退默认）——脚本对 `zc_probe_centers` 只能省略不能传空
+- **UDP 端口对（双实例并行，用户硬性要求）**：长峰 R4.2 = **5010(点云)/5011(参数)**；短峰 sp 保持默认 5000/5001。gen launch 传 `udp_port:=5010 udp_params_port:=5011`（arg 已有，L44-46）；eval 侧新增 arg 透传至 `wave_udp_receiver.launch`（其 `cloud_port/params_port` arg 已有，L17-18）
 - 测试遵循仓库惯例：`scripts/verify_r42_*.py`（纯 python3 断言，可无 master 运行）+ `python3 -m py_compile` + `bash -n` + DRYRUN
 - 注释中文、文件 UTF-8；提交按任务分批
 
@@ -82,6 +83,22 @@ args 区加：
 ```
 
 include 区（与 `ror_enable` 等既有传参行并列）加对应 4 行 `<arg name="X" value="$(arg X)" />`。
+
+- [ ] **Step 2b: 接收器 UDP 端口透传（双实例并行）**
+
+args 区加：
+
+```xml
+<arg name="udp_cloud_port"  default="5000" />
+<arg name="udp_params_port" default="5001" />
+```
+
+在 `wave_udp_receiver.launch` 的 include 内（`publish_stamp_source` 传参行旁）加：
+
+```xml
+<arg name="cloud_port"  value="$(arg udp_cloud_port)" />
+<arg name="params_port" value="$(arg udp_params_port)" />
+```
 
 - [ ] **Step 3: XML 良构校验**
 
@@ -282,7 +299,7 @@ git -C /home/ouc/catkin_ws commit -m "R4.2: 过滤链 L4 逐层计数布点（ma
 
 - [ ] **Step 1: 复制并改造配置区**
 
-差异清单（相对 r40 脚本）：`PREFIX_BASE` 默认 `r52_$(date +%Y%m%d_%H%M%S)`；几何 `S_SIZE=6`（GEN_LX=6、GEN_XOFF=-3.0、N_PTS=36；评估裁剪沿用脚本既有推导，6×6 下即 ±3.0）；`PROBE_R=1.0`（对应 `zc_probe_radii`）；gen/eval 传参新增：
+差异清单（相对 r40 脚本）：`PREFIX_BASE` 默认 `r52_$(date +%Y%m%d_%H%M%S)`；几何 `S_SIZE=6`（GEN_LX=6、GEN_XOFF=-3.0、N_PTS=36；评估裁剪沿用脚本既有推导，6×6 下即 ±3.0）；`PROBE_R=1.0`（对应 `zc_probe_radii`）；**UDP 端口对 5010/5011**（gen 传 `udp_port:=5010 udp_params_port:=5011`；eval 传 `udp_cloud_port:=5010 udp_params_port:=5011`）；gen/eval 传参新增：
 - gen 侧：`noise_enable:=true noise_mode:=<cell> noise_per_frame:=<K> noise_z_min:=-1.5 noise_z_max:=1.5 noise_sigma_z:=0.2 noise_seed:=2028`（z 界与 σ 由 HS 现算：`zmin=$(python3 -c "print(-0.75*HS)")` 等；K=0 格不传 noise 参数）
 - eval 侧：`zc_probe_radii:=1.0 zc_probe_min_points:=1 dir_lse_buf_max:=250000 zc_probe_adaptive_enable:=${ADAPTIVE:-true}` + 六过滤开关按 F-tag 全显式 + **绝不传 `zc_probe_centers`**（省略=自动 3×3）
 - `dir_lse_buf_max` 若 udp_eval 无此 arg 则核对 reconstruction.launch 是否已有（有=直接传；无=加透传，同 Task 2 模式）
@@ -298,8 +315,8 @@ Expected: 无语法错误；打印 A5 格参数串，含 `noise_per_frame:=24 no
 
 - [ ] **Step 3: DRYRUN 断言（红线 1/2/3 的机器检查）**
 
-Run: `grep -c "zc_probe_centers:=" /tmp/r42_dryrun.txt; grep -c "prefilter_enable:=" /tmp/r42_dryrun.txt; grep -c "noise_enable:=true" /tmp/r42_dryrun.txt`
-Expected: `0`（红线 1）、`1`（红线 2）、`1`（K>0 格）
+Run: `grep -c "zc_probe_centers:=" /tmp/r42_dryrun.txt; grep -c "prefilter_enable:=" /tmp/r42_dryrun.txt; grep -c "noise_enable:=true" /tmp/r42_dryrun.txt; grep -c "udp_port:=5010" /tmp/r42_dryrun.txt`
+Expected: `0`（红线 1）、`1`（红线 2）、`1`（K>0 格）、`≥2`（gen+eval 两处端口）
 
 - [ ] **Step 4: Commit**
 
@@ -363,9 +380,10 @@ Run:
 grep -m2 "PROBECK2.*built=9" /tmp/r52*_launch.log
 rosparam get /wave_irregular_publisher/noise_live
 grep -m1 "\[LAYER\].*L4_mad" /tmp/r52*_launch.log
+ss -ulnp 2>/dev/null | grep -E "5010|5011"
 ls /home/ouc/catkin_ws/wave_eval/r52*smoke*lse_spectrum.csv /home/ouc/catkin_ws/wave_eval/r52*smoke*probe_grid.csv
 ```
-Expected: `built=9 first=... last=...`（红线 1/4）；`noise_live=24`；L4_mad 行存在；两 CSV 存在且 `n_used=9`
+Expected: `built=9 first=... last=...`（红线 1/4）；`noise_live=24`；L4_mad 行存在；5010/5011 监听中（双实例端口就绪）；两 CSV 存在且 `n_used=9`
 
 - [ ] **Step 3: 过滤开关在线核对（红线 2）**
 
