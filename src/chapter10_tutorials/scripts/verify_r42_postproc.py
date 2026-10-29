@@ -8,7 +8,9 @@
 ② delta(A5−A1) 与 survival_ratio=delta/K 语义（含 K=0 时 ratio 留空守卫）；
 ③ build_summary 双口径（lse_spectrum 末行 dc 10 值 + probe_grid 末行 dc 5 值）与
    hs_realized=名义×(1−0.148) 真值参考列；
-④ dc() 脏值过滤（|x|>=1e17 纳秒时间戳风格）+ 取末 N 个可解析值的仓库惯例。
+④ dc() 脏值过滤（|x|>=1e17 纳秒时间戳风格）+ 取末 N 个可解析值的仓库惯例；
+⑤ parse_layers 真实 launch 日志形态：无节点名墙钟 token→"proc"、payload 跨物理行拆行
+   （续行以 `| ` 开头、无 [INFO] 前缀）且块内末值覆盖。
 """
 import csv
 import os
@@ -47,17 +49,18 @@ _w("r52test_A1_probe_grid.csv", PROBE_HDR + "0.40,7.1,6.9,9,9\n")
 _w("r52test_A5_probe_grid.csv", PROBE_HDR + "0.31,7.2,7.0,9,9\n")
 
 # eval 日志 A5：同一层（L4_mad）双节点各计各的，且 wave_reconstruction 末值行覆盖早值
+# （行首照抄真实 rospy 渲染 `[INFO] [墙钟] [/节点]: [LAYER] ...`，块间以行首 '[' 分界）
 _w("r52test_A5_launch.log",
-   "INFO [1669000000.123] [/wave_reconstruction]: [LAYER] L4_mad:n=100 avg=40.00 hist={100: 100} nan=0"
+   "[INFO] [1669000000.123] [/wave_reconstruction]: [LAYER] L4_mad:n=100 avg=40.00 hist={100: 100} nan=0"
    " | L4_ror:n=100 avg=38.00 hist={} nan=0\n"
-   "INFO [1669000000.456] [/udp_receiver]: [LAYER] L4_mad:n=100 avg=41.00 hist={} nan=0\n"
-   "INFO [1669000001.789] [/wave_reconstruction]: [LAYER] L4_mad:n=200 avg=36.00 hist={} nan=0\n")
+   "[INFO] [1669000000.456] [/udp_receiver]: [LAYER] L4_mad:n=100 avg=41.00 hist={} nan=0\n"
+   "[INFO] [1669000001.789] [/wave_reconstruction]: [LAYER] L4_mad:n=200 avg=36.00 hist={} nan=0\n")
 
 # eval 日志 A1：wave_reconstruction L4_mad 末值行 avg=12.00（供 delta(A5−A1)=36−12=24 断言）
 _w("r52test_A1_launch.log",
-   "INFO [1669000000.123] [/wave_reconstruction]: [LAYER] L4_mad:n=50 avg=14.00 hist={} nan=0"
+   "[INFO] [1669000000.123] [/wave_reconstruction]: [LAYER] L4_mad:n=50 avg=14.00 hist={} nan=0"
    " | L4_ror:n=50 avg=13.00 hist={} nan=0\n"
-   "INFO [1669000001.456] [/wave_reconstruction]: [LAYER] L4_mad:n=60 avg=12.00 hist={} nan=0\n")
+   "[INFO] [1669000001.456] [/wave_reconstruction]: [LAYER] L4_mad:n=60 avg=12.00 hist={} nan=0\n")
 
 # ---------- ① load_manifest ----------
 rows = pp.load_manifest(os.path.join(TMP, "manifest.csv"))
@@ -97,6 +100,32 @@ la1 = pp.parse_layers(os.path.join(TMP, "r52test_A1_launch.log"))
 assert abs(la1.get(("wave_reconstruction", "L4_mad"), -1.0) - 12.0) < 1e-6, \
     "末值覆盖失败：期望 12.00（而非首行 14.00），实际 %r" % (la1,)
 print("[3] parse_layers OK")
+
+# ---------- ③b parse_layers 真实 launch 日志形态（无节点名 / 拆行 payload） ----------
+# a) 无节点名行：真实 launch 日志 rospy 渲染为 [INFO] [墙钟时间戳]: [LAYER] ...，
+#    方括号内是墙钟（纯数字/点）而非节点名 → 归一 "proc"，不得把时间戳当节点键。
+_w("r52test_proc_line.log",
+   "[INFO] [1793293732.677613]: [LAYER] L4_mad:n=10 avg=40.00 hist={} nan=0\n")
+lproc = pp.parse_layers(os.path.join(TMP, "r52test_proc_line.log"))
+assert abs(lproc.get(("proc", "L4_mad"), -1.0) - 40.0) < 1e-6, \
+    "无节点名行期望键 ('proc','L4_mad')=40.0，实际 %r（若出现 ('1793293732.677613','L4_mad') 说明墙钟归一缺失）" % (lproc,)
+assert ("wave_reconstruction", "L4_mad") not in lproc, \
+    "无节点名行不应产生节点名键：%r" % (lproc,)
+
+# b) 拆行 payload：块头行 + 以 `| ` 开头的续行（无 [INFO] 前缀），
+#    块 regex 应把两物理行并为同一 payload，跨行配对提取且末值覆盖。
+_w("r52test_proc_split.log",
+   "[INFO] [1793293752.677912]: [LAYER] L1_msg:n=1 avg=36.00 hist={36: 1} nan=0\n"
+   "| L4_ror:n=10 avg=38.00 hist={} nan=0 | L4_mad:n=20 avg=38.50 hist={} nan=0\n")
+lsplit = pp.parse_layers(os.path.join(TMP, "r52test_proc_split.log"))
+assert abs(lsplit.get(("proc", "L4_ror"), -1.0) - 38.0) < 1e-6, \
+    "拆行续行 L4_ror 期望 38.00，实际 %r（全量 %r）" % (lsplit.get(("proc", "L4_ror")), lsplit)
+assert abs(lsplit.get(("proc", "L4_mad"), -1.0) - 38.5) < 1e-6, \
+    "拆行 payload L4_mad 期望末值 38.50，实际 %r（全量 %r）" % (lsplit.get(("proc", "L4_mad")), lsplit)
+assert abs(lsplit.get(("proc", "L1_msg"), -1.0) - 36.0) < 1e-6, \
+    "拆行块头行 L1_msg 期望 36.00，实际 %r" % (lsplit,)
+assert len(lsplit) == 3, "拆行块应恰好 3 个 (proc,层) 键，实际 %r" % (lsplit,)
+print("[3b] parse_layers 真实形态（无节点名/拆行）OK")
 
 # ---------- ④ delta(A5−A1) 与 survival_ratio=delta/K ----------
 delta = la5[("wave_reconstruction", "L4_mad")] - la1[("wave_reconstruction", "L4_mad")]

@@ -7,7 +7,8 @@
 - <prefix>_<cell>_lse_spectrum.csv   末行 dc 10 值 [dir_deg,sigma_deg,hm0_m,tp_s,tm01_s,
                                      rss_norm,n_samples,span_sec,tp_wind_a,tp_swell_a]
 - <prefix>_<cell>_probe_grid.csv     末行 dc 5 值 [Hm0_m,Tp_spec_s,Tm_zc_s,n_used,n_total]
-- /tmp/<prefix>*_launch.log          eval 侧 [LAYER] 层计数日志（rospy 渲染：[节点]: [LAYER] ...，
+- /tmp/<prefix>*_launch.log          eval 侧 [LAYER] 层计数日志（rospy 渲染 [INFO] [墙钟]: [LAYER] ...：
+                                     头 token 纯数字/点→归一 "proc"、带节点名则保留；长 payload 可跨物理行；
                                      part=L4_mad:n=12 avg=36.00 hist={...} nan=0，见 wave_layer_counters.py）
 
 输出（--out 目录下）：
@@ -33,7 +34,10 @@ PAIRS = [
     ("B3", "A1"),                               # surface F0：K=24 vs A1
 ]
 
-LAYER_LINE_RE = re.compile(r"\[([^\]]+)\]:\s*\[LAYER\]\s+(.*)$")
+# 整文件文本块匹配（适配真实 launch 日志）：块头 `[token]: [LAYER]` 的 token 为墙钟时间戳
+# （纯数字/点，无节点名）或节点名；payload 到下一行首 '['（下一条 rospy 日志）或文件尾，
+# 长 payload 被拆成多个物理行（续行以 `| ` 开头、无 [INFO] 前缀）时由 re.S 下惰性 `.` 自然吸收。
+LAYER_BLOCK_RE = re.compile(r"\[([^\]]+)\]:\s*\[LAYER\]\s+(.*?)(?=\n\[|\Z)", re.S)
 LAYER_PART_RE = re.compile(r"(\w+):n=(\d+)\s+avg=([\d.eE+-]+)")
 LSE_FIELDS = ["dir_deg", "sigma_deg", "hm0_m", "tp_s", "tm01_s",
               "rss_norm", "n_samples", "span_sec", "tp_wind_a", "tp_swell_a"]
@@ -85,23 +89,30 @@ def load_manifest(path):
         return list(csv.DictReader(f))
 
 
-def parse_layers(log_path):
-    """解析 [LAYER] 日志 → dict[(节点, 层名)] = 末次 avg（按文件行序覆盖）。
+def _norm_node(tok):
+    """块头 token → 节点键：纯数字/点（rospy 墙钟时间戳，真实 launch 日志无节点名）→ "proc"；
+    否则视为节点名，去首部 '/' 保留（如 [/wave_reconstruction]:）。"""
+    tok = tok.strip()
+    return "proc" if re.fullmatch(r"[0-9.]+", tok) else tok.lstrip("/")
 
-    节点名取 rospy 前缀 [nodename]: 中的 nodename（去首部 '/'），
-    层串内逐 part 提取 (层名, n, avg)；不同节点同名层各记各键、绝不混并。
+
+def parse_layers(log_path):
+    """解析 [LAYER] 日志 → dict[(节点, 层名)] = 末次 avg（按文件顺序覆盖）。
+
+    整文件文本块匹配（LAYER_BLOCK_RE）：块头 token 经 _norm_node 归一为节点键
+    （真实 launch 日志为墙钟时间戳→"proc"；带节点名的日志保留节点名），
+    payload 可跨物理行，层串内逐 part 用 LAYER_PART_RE 提取 (层名, n, avg)；
+    不同节点同名层各记各键、绝不混并。
     """
     out = {}
     if not log_path or not os.path.exists(log_path):
         return out
-    with open(log_path) as f:
-        for line in f:
-            m = LAYER_LINE_RE.search(line)
-            if not m:
-                continue
-            node = m.group(1).lstrip("/")
-            for pm in LAYER_PART_RE.finditer(m.group(2)):
-                out[(node, pm.group(1))] = float(pm.group(3))
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    for bm in LAYER_BLOCK_RE.finditer(text):
+        node = _norm_node(bm.group(1))
+        for layer, _n, avg in LAYER_PART_RE.findall(bm.group(2)):
+            out[(node, layer)] = float(avg)
     return out
 
 
