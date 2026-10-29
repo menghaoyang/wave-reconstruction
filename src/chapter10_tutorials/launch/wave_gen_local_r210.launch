@@ -40,6 +40,14 @@
   <!-- R2.10 新增：空白约束窗（默认中央 9×9 m） -->
   <arg name="holes_x_min"      default="-4.5" />
   <arg name="holes_x_max"      default="4.5" />
+  <!-- R4.2：噪点注入透传（publisher ~noise_* 参数已实现，此处补 launch 链） -->
+  <arg name="noise_enable"    default="false" />
+  <arg name="noise_mode"      default="uniform" />
+  <arg name="noise_per_frame" default="0" />
+  <arg name="noise_z_min"     default="-1.5" />
+  <arg name="noise_z_max"     default="1.5" />
+  <arg name="noise_sigma_z"   default="0.2" />
+  <arg name="noise_seed"      default="2028" />
   <!-- UDP 回环目标 -->
   <arg name="udp_ip"           default="127.0.0.1" />
   <arg name="udp_port"         default="5000" />
@@ -86,6 +94,14 @@
     <param name="wander_hole_count" value="$(arg wander_hole_count)" />
     <param name="holes_x_min" value="$(arg holes_x_min)" />
     <param name="holes_x_max" value="$(arg holes_x_max)" />
+    <!-- 噪点注入（R4.2；默认关，head-K 约定见 publisher） -->
+    <param name="noise_enable" value="$(arg noise_enable)" />
+    <param name="noise_mode" value="$(arg noise_mode)" />
+    <param name="noise_per_frame" value="$(arg noise_per_frame)" />
+    <param name="noise_z_min" value="$(arg noise_z_min)" />
+    <param name="noise_z_max" value="$(arg noise_z_max)" />
+    <param name="noise_sigma_z" value="$(arg noise_sigma_z)" />
+    <param name="noise_seed" value="$(arg noise_seed)" />
     <!-- UDP 回环 -->
     <param name="udp_enable" value="true" />
     <param name="udp_target_ip" value="$(arg udp_ip)" />
