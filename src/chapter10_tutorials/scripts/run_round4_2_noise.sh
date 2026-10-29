@@ -450,7 +450,10 @@ main() {
   ensure_rosmaster
   ensure_eval_master
 
-  echo "idx,cell,n_random,n_wander,nominal_left,hs,dir,prefix,converge_sec,measure_sec,noise_k,noise_mode,filter_tag" > "$MANIFEST"
+  # R4.2 fix4：manifest 头仅在文件不存在/为空时写（同前缀补跑格不得截断既有清单）
+  if [ ! -s "$MANIFEST" ]; then
+    echo "idx,cell,n_random,n_wander,nominal_left,hs,dir,prefix,converge_sec,measure_sec,noise_k,noise_mode,filter_tag" > "$MANIFEST"
+  fi
 
   local idx=0
   local total
