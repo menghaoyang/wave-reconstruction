@@ -1598,6 +1598,9 @@ class LivoxWaveProcessor:
 					_tide_m_fallback,
 				)
 				_tide_m = _tide_m_fallback
+		# R4.2：过滤链逐层计数（L4_*）；级关闭→记录链入口点数（直通语义）
+		_n_chain_in = int(b_points.shape[0])
+		_l4 = {"L4_mad": None, "L4_ror": None, "L4_temp": None, "L4_sor": None, "L4_mcf": None}
 		b_points, reason_post, skips_post = apply_prefilter_mad(
 			b_points,
 			self.prefilter_enable,
@@ -1621,6 +1624,8 @@ class LivoxWaveProcessor:
 			elif reason_post == "mad_empty":
 				rospy.logwarn_throttle(self.log_throttle_sec, "MAD 过滤后无有效点，丢弃该帧")
 			return
+		# R4.2：L4_mad = MAD 级输出点数（该帧被丢弃则不记录）
+		_l4["L4_mad"] = int(len(b_points))
 		# 方法三～六：保护带 |z - tide_m| <= protect_m（潮位上下对称）内的点不过滤；
 		# 保护带外（潮位以上 OR 以下超出范围）的点参与后续噪点过滤
 		_any_noise_filter = (self.ror_enable or self.temporal_enable
@@ -1638,19 +1643,23 @@ class LivoxWaveProcessor:
 				# 方法三：半径离群点剔除（ROR）——孤立噪点邻居稀少
 				if self.ror_enable:
 					pts_filter = apply_ror(pts_filter, self.ror_radius_m, self.ror_min_neighbors)
+					_l4["L4_ror"] = int(pts_filter.shape[0])
 				# 方法四：帧间时序一致性过滤——只出现在少数帧中的点视为瞬时噪点
 				if self.temporal_enable:
 					pts_filter = self._temporal_filter.update_and_filter(pts_filter)
+					_l4["L4_temp"] = int(pts_filter.shape[0])
 				# 方法五：统计离群点剔除（SOR）——k-NN 均值距离异常大的点视为孤立噪点
 				# 比 ROR 更适配 LiDAR 远近密度不均（远处点稀疏但仍属正常波浪点）
 				if self.sor_enable and pts_filter.size > 0:
 					pts_filter = apply_sor(pts_filter, self.sor_k_neighbors, self.sor_std_ratio)
+					_l4["L4_sor"] = int(pts_filter.shape[0])
 				# 方法六：最小聚类尺寸过滤（MCF）——真实波浪形成大连通簇，噪点是孤立单点或极小簇
 				# 直接利用"真实波浪点云是一簇一簇"的物理特征
 				if self.mcf_enable and pts_filter.size > 0:
 					pts_filter = apply_min_cluster_filter(
 						pts_filter, self.mcf_cluster_radius_m, self.mcf_min_cluster_size
 					)
+					_l4["L4_mcf"] = int(pts_filter.shape[0])
 			if pts_safe.size > 0 and pts_filter.size > 0:
 				b_points = np.vstack([pts_safe, pts_filter])
 			elif pts_safe.size > 0:
@@ -1658,6 +1667,13 @@ class LivoxWaveProcessor:
 			elif pts_filter.size > 0:
 				b_points = pts_filter
 			# else: 极罕见的全删退化，保持 b_points 原值
+		# R4.2：过滤链末尾统一上报 L4_*（级未启用/未命中→回退链入口点数，直通语义）
+		try:
+			from wave_layer_counters import LayerCounters
+			for _k4, _v4 in _l4.items():
+				LayerCounters.inst().bump(_k4, _v4 if _v4 is not None else _n_chain_in)
+		except Exception:
+			pass
 
 		# R3.4：多帧积累已删除（用户指令）——潮位/梯度/空间SIG 均为时间窗累积估计器，
 		# 逐帧点数增多无增益，且会把时间类口径（ZC/4σ_ts/tdsig）采样率砍到 1/N；
