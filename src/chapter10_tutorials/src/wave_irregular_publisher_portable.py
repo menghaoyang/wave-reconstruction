@@ -131,6 +131,28 @@ def parse_components(raw_list) -> List[Tuple[float, float, float, float, float]]
     return comps
 
 
+def _generate_noise_points(rng, k, mode, x_min, x_max, y_min, y_max,
+                           z_min, z_max, sigma_z, surface_fn=None):
+    """R4.2：生成每帧噪声点（默认关闭；head-K 约定——返回数组固定置于帧点云头部）。
+
+    mode:
+      "uniform" — 空间均匀杂波：x/y 域内均匀撒点，z~U[z_min, z_max]（海杂波/漂浮物）
+      "surface" — 贴面软噪声：x/y 同上，z = surface_fn(x,y) + N(0, sigma_z)（泡沫/喷溅，
+                  z 向与波面不可分）；surface_fn 为 None 时退回 uniform 的 z 语义
+    返回 (k,3) float32；k<=0 返回 (0,3)。
+    """
+    k = int(k)
+    if k <= 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    xs = rng.uniform(float(x_min), float(x_max), k)
+    ys = rng.uniform(float(y_min), float(y_max), k)
+    if mode == "surface" and surface_fn is not None:
+        zs = np.asarray(surface_fn(xs, ys), dtype=np.float64) + rng.normal(0.0, float(sigma_z), k)
+    else:
+        zs = rng.uniform(float(z_min), float(z_max), k)
+    return np.column_stack((xs, ys, zs)).astype(np.float32)
+
+
 def compute_time_domain_h13(
     components: List[Tuple[float, float, float, float, float]],
     window_sec: float,
@@ -951,6 +973,19 @@ def main() -> None:
     # 背波点保留密度（0~1）：默认低密度 15%
     backface_density = float(rospy.get_param("~backface_density", 0.15))
     backface_cos_threshold = float(rospy.get_param("~backface_cos_threshold", 0.0))
+    # ── R4.2 噪声注入参数（默认全关，向后兼容）──
+    # head-K 约定：噪声点固定放帧点云数组头部前 K 个，供离线 bag 精标按位置取真值
+    noise_enable = bool(rospy.get_param("~noise_enable", False))
+    noise_mode = str(rospy.get_param("~noise_mode", "uniform"))
+    noise_per_frame = int(rospy.get_param("~noise_per_frame", 0))
+    noise_z_min = float(rospy.get_param("~noise_z_min", -1.5))
+    noise_z_max = float(rospy.get_param("~noise_z_max", 1.5))
+    noise_sigma_z = float(rospy.get_param("~noise_sigma_z", 0.2))
+    noise_seed = int(rospy.get_param("~noise_seed", 2028))
+    rospy.set_param("~noise_live", int(noise_per_frame) if noise_enable else 0)
+    if noise_enable:
+        rospy.loginfo("[NOISE] enable mode=%s K=%d z=[%.2f,%.2f] sigma=%.2f seed=%d",
+                      noise_mode, noise_per_frame, noise_z_min, noise_z_max, noise_sigma_z, noise_seed)
     # LiDAR 安装位置（x, y, z），用于计算视线向量
     lidar_origin = rospy.get_param("~lidar_origin", [0.0, 0.0, 2.0])
     # ── 波致姿态（用于可视化横摇/纵摇/垂荡）──
@@ -1574,6 +1609,7 @@ def main() -> None:
     rate = rospy.Rate(rate_hz)
     t0 = rospy.Time.now().to_sec()
     rng_rot = np.random.default_rng(rot_seed)
+    rng_noise = np.random.default_rng(noise_seed)
     rot_current = np.zeros(3, dtype=np.float32)
     heave_cur = 0.0
 
@@ -1725,6 +1761,19 @@ def main() -> None:
                 n_keep = 1
             keep_back_idx = rng_backface.choice(back_idx, size=n_keep, replace=False)
         pts_pub = np.vstack((pts_main[front_idx], pts_main[keep_back_idx])).astype(np.float32)
+
+        # ── R4.2 噪声注入（默认关闭；head-K 约定：噪声点固定帧数组前 K 个）──
+        # 注入位于背波面剔除之后、平台旋转之前（传感器系杂波，随旋转一并进入接收端）
+        if noise_enable and noise_per_frame > 0:
+            noise_pts = _generate_noise_points(
+                rng_noise, int(noise_per_frame), noise_mode,
+                float(x_offset), float(x_offset + length_x),
+                -float(width_y) / 2.0, float(width_y) / 2.0,
+                noise_z_min, noise_z_max, noise_sigma_z,
+                surface_fn=(lambda nx, ny: _compute_surface_and_slope(nx, ny, t)[0])
+                if noise_mode == "surface" else None)
+            if noise_pts.shape[0] > 0:
+                pts_pub = np.vstack((noise_pts, pts_pub)).astype(np.float32)
 
         # ── 平台旋转扰动 ──
         # 模拟无人船/浮标在波浪中的运动。
