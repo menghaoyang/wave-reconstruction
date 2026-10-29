@@ -9,12 +9,14 @@
 #   - 探针：单探针→3×3 自动网格（省略 zc_probe_centers 即自动），半径 1.5→1.0 m
 #   - 海况：Hs 扫描→固定 Hs=2.0 m、dir=45°；自变量改为 噪点剂量 K × 模式 × 过滤
 #   - 12 格 = K∈{0,4,12,24} × 模式{uniform,surface} × 过滤 F0-F3（head-K 注入，seed 2028）
-#   - gen 侧：noise_* 透传 + UDP 5010/5011（错开默认 5000/5001，支持与 sp 工作空间并行）
+#   - gen 侧：noise_* 透传 + UDP 5020/5021（Fix Round 1：5000/5001 与 5010/5011 均已被
+#     sp 双实例 r52ac1_h40/r52ac2_h05 占用，长峰 R4.2 改用 5020/5021，可环境变量覆盖）
 #   - eval 侧：六开关过滤消融（ftag_args）+ 探针/自适应/缓冲参数；master 仍 11399
 #   - DRYRUN=1 只打印每格参数串，无任何副作用（不 roscore/pkill/写盘）
 #
 # 安全红线（同 R2.9/2.10/3.x）：
 #   - pkill 一律带 [w] 首字符防自匹配
+#   - pkill 按工作空间路径/csv_prefix 作用域化，绝不跨工作空间匹配（sp 双实例并行运行中）
 #   - 只按 launch 文件名定位本实例
 #   - 绝不 pkill -f rosmaster（只清 11399 端口的实例 master）
 # =====================================================================
@@ -26,6 +28,10 @@ TUT="$ROOT/src/chapter10_tutorials"
 OUT="$ROOT/wave_eval"
 GEN_MASTER_PORT=11399
 GEN_LAUNCH=wave_gen_local_r210.launch
+# R4.2 Fix Round 1：UDP 端口——5000/5001 与 5010/5011 均被 sp 双实例（r52ac1/r52ac2）
+# 占用，长峰 R4.2 使用 5020/5021；再冲突时用环境变量改口
+UDP_CLOUD_PORT="${UDP_CLOUD_PORT:-5020}"
+UDP_PARAMS_PORT="${UDP_PARAMS_PORT:-5021}"
 
 # 每格时序（与 R2.9/2.10 相同：滑窗 300 s 是硬成本）
 CONVERGE="${CONVERGE:-300}"
@@ -143,11 +149,13 @@ cleanup() {
   stop_csv_recorders
   [ -n "$C_LAUNCH_PID" ] && kill -9 "$C_LAUNCH_PID" 2>/dev/null
   [ -n "$G_LAUNCH_PID" ] && kill -9 "$G_LAUNCH_PID" 2>/dev/null
-  pkill -9 -f "[w]ave_udp_eval.launch" 2>/dev/null
-  pkill -9 -f "[w]ave_pointcloud_udp_receiver" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction.py" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction_eval" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction_csv_logger" 2>/dev/null
+  # R4.2 Fix Round 1：全部作用域化——eval roslaunch 按本实例 csv_prefix 前缀匹配，
+  # 节点按本工作空间全路径匹配；sp 双实例（r52ac1/r52ac2 前缀 + 另一工作空间路径）均不命中
+  pkill -9 -f "[w]ave_udp_eval.launch.*csv_prefix:=${PREFIX_BASE}" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_pointcloud_udp_receiver.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction_eval.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction_csv_logger.py" 2>/dev/null
   if [ "$G_STARTED" = "1" ]; then
     stop_generator
   fi
@@ -155,10 +163,11 @@ cleanup() {
   pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
   pkill -9 -f "[r]oscore -p $GEN_MASTER_PORT" 2>/dev/null
   sleep 2
-  echo "[cleanup] 残留: $(pgrep -cf '[w]ave_reconstruction|[w]ave_pointcloud|[w]ave_irregular_publisher_portable' || echo 0)"
+  # R4.2 Fix：残留计数同样按本工作空间路径作用域（否则会把并行实例误计入）
+  echo "[cleanup] 残留: $(pgrep -cf '/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_(reconstruction|pointcloud_udp_receiver|irregular_publisher_portable)' || echo 0)"
 }
 
-# ---------- 本机生成端（独立 master :11399，UDP 5010/5011） ----------
+# ---------- 本机生成端（独立 master :11399，UDP 5020/5021，见 UDP_CLOUD_PORT/UDP_PARAMS_PORT） ----------
 start_generator() {
   local hs="$1" dir="$2" extra
   extra="$(cell_noise_args "$CUR_CELL")"
@@ -174,27 +183,30 @@ start_generator() {
       ochi_tp_ratio:="$OCHI_RATIO" ochi_frac2:="$OCHI_FRAC2" \
       n_components:="$N_COMP" \
       holes_x_min:="-1.0" holes_x_max:="1.0" \
-      udp_port:=5010 udp_params_port:=5011 noise_seed:="$NOISE_SEED" \
+      udp_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" noise_seed:="$NOISE_SEED" \
       $extra > "/tmp/${CUR_PREFIX}_gen.log" 2>&1 &
   G_LAUNCH_PID=$!
   G_STARTED=1
 }
 
 stop_generator() {
-  local rpid
-  rpid=$(pgrep -f "[w]ave_gen_local_r210\.launch" | head -1)
+  # R4.2 Fix Round 1：gen launch 与并行实例同名且父进程 cmdline 无 csv_prefix，无法 -f 区分——
+  # 父进程一律用本脚本记录的 G_LAUNCH_PID 按进程组回收，绝不按名 pgrep/pkill gen launch
+  local rpid="$G_LAUNCH_PID"
   if [ -n "$rpid" ]; then
     pkill -9 -P "$rpid" 2>/dev/null
     kill -9 "$rpid" 2>/dev/null
   fi
-  pkill -9 -f "[w]ave_irregular_publisher_r210" 2>/dev/null
+  # 生成器节点 cmdline 含本工作空间全路径，按路径安全兜底
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_irregular_publisher_portable.py" 2>/dev/null
   G_STARTED=0
 }
 
 wait_for_generator() {
   local timeout="${1:-60}" n=0
   while [ "$n" -lt "$timeout" ]; do
-    if pgrep -f "[w]ave_gen_local_r210\.launch" >/dev/null 2>&1; then
+    # R4.2 Fix：按记录 PID 探活——按 launch 名 pgrep 会误匹配并行实例的同名 gen 进程
+    if [ -n "$G_LAUNCH_PID" ] && kill -0 "$G_LAUNCH_PID" 2>/dev/null; then
       return 0
     fi
     sleep 2
@@ -204,7 +216,7 @@ wait_for_generator() {
 }
 
 check_generator_alive() {
-  pgrep -f "[w]ave_gen_local_r210\.launch" >/dev/null 2>&1
+  [ -n "$G_LAUNCH_PID" ] && kill -0 "$G_LAUNCH_PID" 2>/dev/null
 }
 
 # ---------- C 机重建栈（默认 master，c9 口径固定 9m 拟合窗） ----------
@@ -240,7 +252,7 @@ start_c_stack() {
     zc_probe_radii:="$PROBE_R" \
     zc_probe_min_points:=1 dir_lse_buf_max:=250000 \
     zc_probe_adaptive_enable:="$ADAPTIVE" \
-    udp_cloud_port:=5010 udp_params_port:=5011 \
+    udp_cloud_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" \\
     rviz_enable:=false foxglove_enable:=false \
     hs_apod_enable:="$LEGACY_ENABLE" zc_h13_cal_enable:="$LEGACY_ENABLE" \
     $(ftag_args "$(cell_ftag "$CUR_CELL")") \
@@ -279,7 +291,12 @@ start_csv_recorders() {
 }
 
 stop_csv_recorders() {
-  pkill -f "rostopic echo -p /wave" 2>/dev/null || true
+  # R4.2 Fix Round 1：rostopic echo 由本脚本启动且 PID 已记录在 CSV_PIDS——按 PID 精确回收；
+  # 原 `pkill -f "rostopic echo -p /wave"` 无作用域，会误杀并行实例的同款记录器，故废除
+  local p
+  for p in $CSV_PIDS; do
+    kill -9 "$p" 2>/dev/null || true
+  done
   CSV_PIDS=""
 }
 
@@ -302,7 +319,8 @@ stop_snapshot() {
     kill -9 "$SNAP_PID" 2>/dev/null
     SNAP_PID=""
   fi
-  pkill -f "[s]napshot_cloud_r210" 2>/dev/null || true
+  # R4.2 Fix：快照脚本以 $TUT/scripts 全路径启动（cmdline 含全路径），按路径作用域兜底
+  pkill -f "/home/ouc/catkin_ws/src/chapter10_tutorials/scripts/[s]napshot_cloud_r210.py" 2>/dev/null || true
 }
 
 # ---------- 链路健康检查（真值列出现有限值才算通） ----------
@@ -343,23 +361,33 @@ main() {
     local cell k mode ftag
     for cell in $CELLS; do
       k="$(cell_k "$cell")"; mode="$(cell_mode "$cell")"; ftag="$(cell_ftag "$cell")"
-      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: gen: hs:=$COND_HS dir_deg:=$COND_DIR gen_length_x:=$GEN_LX x_offset:=$GEN_XOFF width_y:=$S_SIZE n_points:=$N_PTS holes_x_min:=-1.0 holes_x_max:=1.0 udp_port:=5010 udp_params_port:=5011 noise_seed:=$NOISE_SEED $(cell_noise_args "$cell")"
-      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: eval: x_min:=-3.0 x_max:=3.0 y_min:=-3.0 y_max:=3.0 zc_probe_radii:=$PROBE_R zc_probe_min_points:=1 dir_lse_buf_max:=250000 zc_probe_adaptive_enable:=$ADAPTIVE udp_cloud_port:=5010 udp_params_port:=5011 $(ftag_args "$ftag")"
+      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: gen: hs:=$COND_HS dir_deg:=$COND_DIR gen_length_x:=$GEN_LX x_offset:=$GEN_XOFF width_y:=$S_SIZE n_points:=$N_PTS holes_x_min:=-1.0 holes_x_max:=1.0 udp_port:=${UDP_CLOUD_PORT} udp_params_port:=${UDP_PARAMS_PORT} noise_seed:=$NOISE_SEED $(cell_noise_args "$cell")"
+      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: eval: x_min:=-3.0 x_max:=3.0 y_min:=-3.0 y_max:=3.0 zc_probe_radii:=$PROBE_R zc_probe_min_points:=1 dir_lse_buf_max:=250000 zc_probe_adaptive_enable:=$ADAPTIVE udp_cloud_port:=${UDP_CLOUD_PORT} udp_params_port:=${UDP_PARAMS_PORT} $(ftag_args "$ftag")"
     done
     return 0
   fi
 
   echo "================================================================"
-  echo " 第 4.2 轮：噪点注入 × 过滤消融 12 格（R4.1 口径 6×6 m / 36 点帧，UDP 5010-5011）"
+  echo " 第 4.2 轮：噪点注入 × 过滤消融 12 格（R4.1 口径 6×6 m / 36 点帧，UDP ${UDP_CLOUD_PORT}-${UDP_PARAMS_PORT}）"
   echo "================================================================"
   echo " 前缀基名 : $PREFIX_BASE"
-  echo " 生成端   : 本机 $GEN_LAUNCH（独立 master :$GEN_MASTER_PORT，UDP 回环 5010/5011）"
+  echo " 生成端   : 本机 $GEN_LAUNCH（独立 master :$GEN_MASTER_PORT，UDP 回环 ${UDP_CLOUD_PORT}/${UDP_PARAMS_PORT}）"
   echo " 探针     : 3×3 自动网格 r=${PROBE_R} m（省略 centers 即自动），min_points=1，buf_max=250000"
   echo " 每格     : 收敛 ${CONVERGE}s + 测量 ${MEASURE}s + 收尾 ${TAIL}s"
   echo " 口径     : Hs=${COND_HS} m 固定，dir=${COND_DIR}°，$N_PTS 点/帧，噪点 K×模式×过滤 F0-F3"
   echo " 矩阵     : ${CELLS}"
   echo
 
+  # R4.2 Fix Round 1：端口预检守卫——云/参数 UDP 端口被占则拒绝启动（绝不杀未知占用者）
+  local _pt
+  for _pt in "$UDP_CLOUD_PORT" "$UDP_PARAMS_PORT"; do
+    if ss -ulnp 2>/dev/null | grep -q ":${_pt} "; then
+      echo "[ABORT] UDP ${_pt} 已被占用（可能是并行实例栈）；本脚本不抢端口，请改 UDP_CLOUD_PORT/UDP_PARAMS_PORT 或先停占用者" >&2
+      exit 1
+    fi
+  done
+  # 11399：沿袭既有清理——模式含 `-p $GEN_MASTER_PORT`，只命中本线实例 master
+  # （并行栈用默认 master 11311，cmdline 不含 -p 11399，不可能被匹配）
   if ss -ltn 2>/dev/null | grep -q ":$GEN_MASTER_PORT "; then
     echo "[提示] 端口 $GEN_MASTER_PORT 已被占用（可能残留实例 master），先清理"
     pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
@@ -457,11 +485,12 @@ stop_c_stack() {
     kill -9 "$C_LAUNCH_PID" 2>/dev/null
     C_LAUNCH_PID=""
   fi
-  pkill -9 -f "[w]ave_udp_eval.launch" 2>/dev/null
-  pkill -9 -f "[w]ave_pointcloud_udp_receiver" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction.py" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction_eval" 2>/dev/null
-  pkill -9 -f "[w]ave_reconstruction_csv_logger" 2>/dev/null
+  # R4.2 Fix Round 1：与 cleanup 同规则（csv_prefix 前缀 / 本工作空间全路径作用域）
+  pkill -9 -f "[w]ave_udp_eval.launch.*csv_prefix:=${PREFIX_BASE}" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_pointcloud_udp_receiver.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction_eval.py" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction_csv_logger.py" 2>/dev/null
   sleep 3
 }
 
@@ -471,9 +500,12 @@ if [ "$DRYRUN" != "1" ]; then
 (
   sleep "$WATCHDOG_SEC"
   echo "[watchdog] 超时 ${WATCHDOG_SEC}s，强制清理" >&2
-  pkill -9 -f "[w]ave_reconstruction" 2>/dev/null
-  pkill -9 -f "[w]ave_pointcloud_udp" 2>/dev/null
-  pkill -9 -f "[w]ave_gen_local_r210" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_reconstruction" 2>/dev/null
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_pointcloud_udp_receiver.py" 2>/dev/null
+  # R4.2 Fix Round 1：原 `[w]ave_gen_local_r210` 按名匹配已删除——gen launch 与并行实例
+  # 同名且父进程 cmdline 无 csv_prefix，无法 -f 区分；父进程由 stop_generator 的
+  # PID/进程组回收，此处仅按本工作空间全路径兜底清理生成器节点
+  pkill -9 -f "/home/ouc/catkin_ws/src/chapter10_tutorials/src/[w]ave_irregular_publisher_portable.py" 2>/dev/null
   pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
 ) &
 WATCHDOG_PID=$!
