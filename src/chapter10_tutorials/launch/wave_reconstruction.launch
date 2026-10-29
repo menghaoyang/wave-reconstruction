@@ -136,6 +136,8 @@
   <arg name="hs_apod_spec_avg_n"    default="12" />
   <arg name="hs_apod_spec_min_fill" default="6" />
   <arg name="hs_apod_min_span_frac" default="0.9" />
+  <!-- R4.2：dir_lse 序列缓冲上限（36 点/帧长跑防无界增长；默认与代码一致） -->
+  <arg name="dir_lse_buf_max" default="20000" />
   <!-- ZC 零上跨 H1/3 口径修正：H1/3 = mean(top-1/3 trough-to-crest) 对本谱型
        （有限条等能量谱线、非高斯）本征地偏低 ⇒ top-1/3 均值 / 4σ = c_int。
        c_int **随海况单调上升**（Hs 越小 ⇒ 相对带宽越大 ⇒ 越偏离 Rayleigh）：
@@ -498,6 +500,7 @@
     <param name="prefilter_dirty_filter_score_threshold" value="$(arg prefilter_dirty_filter_score_threshold)" />
     <param name="prefilter_dirty_mad_score_threshold" value="$(arg prefilter_dirty_mad_score_threshold)" />
     <param name="prefilter_dirty_history_size" value="$(arg prefilter_dirty_history_size)" />
+    <param name="dir_lse_buf_max" value="$(arg dir_lse_buf_max)" />
     <param name="zc_window_sec" value="$(arg zc_window_sec)" />
     <param name="publish_min_fill" value="$(arg publish_min_fill)" />
     <param name="publish_min_mean" value="$(arg publish_min_mean)" />

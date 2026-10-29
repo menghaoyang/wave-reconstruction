@@ -59,6 +59,9 @@
   <arg name="zc_probe_adaptive_enable" default="true" />
   <arg name="zc_probe_min_points"      default="2" />
 
+  <!-- R4.2：dir_lse 序列缓冲上限透传（36 点/帧长跑防无界增长） -->
+  <arg name="dir_lse_buf_max" default="20000" />
+
   <!-- R4.2：接收器 UDP 端口透传（双实例并行实验时避免端口冲突） -->
   <arg name="udp_cloud_port"  default="5000" />
   <arg name="udp_params_port" default="5001" />
@@ -104,6 +107,7 @@
     <arg name="prefilter_mad_enable" value="$(arg prefilter_mad_enable)" />
     <arg name="zc_probe_adaptive_enable" value="$(arg zc_probe_adaptive_enable)" />
     <arg name="zc_probe_min_points" value="$(arg zc_probe_min_points)" />
+    <arg name="dir_lse_buf_max" value="$(arg dir_lse_buf_max)" />
   </include>
 
   <!-- 3) 评估端 + CSV（真值取 /wave/summary_gen，由接收端从 UDP 分量表换算） -->
