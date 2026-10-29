@@ -1,0 +1,488 @@
+#!/usr/bin/env bash
+# =====================================================================
+# 第 4.2 轮：噪点注入 × 过滤消融 12 格 编排脚本（长峰线，本机生成版）
+#
+# 规格：src/docs/superpowers/specs/2026-10-29-round42-noise-injection-design.md
+#
+# 与 R3.11v2（r40 前缀）的差异：
+#   - 视场 2×2→6×6 m（S_SIZE=6，N_PTS=36，GEN_XOFF=-3.0，R4.1 口径）
+#   - 探针：单探针→3×3 自动网格（省略 zc_probe_centers 即自动），半径 1.5→1.0 m
+#   - 海况：Hs 扫描→固定 Hs=2.0 m、dir=45°；自变量改为 噪点剂量 K × 模式 × 过滤
+#   - 12 格 = K∈{0,4,12,24} × 模式{uniform,surface} × 过滤 F0-F3（head-K 注入，seed 2028）
+#   - gen 侧：noise_* 透传 + UDP 5010/5011（错开默认 5000/5001，支持与 sp 工作空间并行）
+#   - eval 侧：六开关过滤消融（ftag_args）+ 探针/自适应/缓冲参数；master 仍 11399
+#   - DRYRUN=1 只打印每格参数串，无任何副作用（不 roscore/pkill/写盘）
+#
+# 安全红线（同 R2.9/2.10/3.x）：
+#   - pkill 一律带 [w] 首字符防自匹配
+#   - 只按 launch 文件名定位本实例
+#   - 绝不 pkill -f rosmaster（只清 11399 端口的实例 master）
+# =====================================================================
+set -uo pipefail
+
+# ---------- 可配置项 ----------
+ROOT=/home/ouc/catkin_ws
+TUT="$ROOT/src/chapter10_tutorials"
+OUT="$ROOT/wave_eval"
+GEN_MASTER_PORT=11399
+GEN_LAUNCH=wave_gen_local_r210.launch
+
+# 每格时序（与 R2.9/2.10 相同：滑窗 300 s 是硬成本）
+CONVERGE="${CONVERGE:-300}"
+MEASURE="${MEASURE:-300}"
+TAIL="${TAIL:-40}"
+RUN_SEC=$((CONVERGE + MEASURE))
+SLOT_SEC=$((RUN_SEC + TAIL))
+
+# 格子子集选择（冒烟/续跑用）
+CELLS="${CELLS:-A1 A2 A3 A4 A5 A6 A6b A7 A7b B1 B2 B3}"
+SNAP_CELLS="${SNAP_CELLS:-A5 B3}"
+DRYRUN="${DRYRUN:-0}"
+
+# 探针（R4.1 口径：3×3 自动网格——省略 zc_probe_centers 即自动，绝不显式传点；
+# probe_grid_nx/ny 不传，保持 launch 默认 3×3）
+PROBE_R="${PROBE_R:-1.0}"
+LEGACY_ENABLE="${LEGACY_ENABLE:-false}"
+
+# R4.2：噪点种子（gen 侧）/ 探针自适应开关（eval 侧）
+NOISE_SEED="${NOISE_SEED:-2028}"
+ADAPTIVE="${ADAPTIVE:-true}"
+
+# Ochi 双峰（与 R2.6~2.10 一致）
+OCHI_L1=1.5; OCHI_L2=3.0; OCHI_RATIO=2.0; OCHI_FRAC2=0.35; N_COMP=10
+
+# 几何：拟合域 9 m 居中；生成域 x 两端各延伸 0 m；密度 1 点/m²（R4.1 口径 6×6）
+S_SIZE=6
+EXT_X=0
+GEN_LX=$((S_SIZE + 2 * EXT_X))          # 6
+GEN_XOFF="$(python3 -c "print(-($GEN_LX)/2.0)")"   # -3.0
+N_PTS=$((GEN_LX * S_SIZE))              # 36
+
+# 海况固定（本轮不做 Hs 扫描；自变量是噪点剂量 K）
+COND_HS="2.0"
+COND_DIR="45"
+# 噪点垂直参数现算（避免写死漂移）：z 范围 ±0.75*Hs，sigma_z=0.1*Hs → -1.50/1.50/0.20
+NOISE_Z_MIN="$(python3 -c "print('%.2f'%(-0.75*$COND_HS))")"
+NOISE_Z_MAX="$(python3 -c "print('%.2f'%(0.75*$COND_HS))")"
+NOISE_SIGMA_Z="$(python3 -c "print('%.2f'%(0.1*$COND_HS))")"
+
+PREFIX_BASE="${PREFIX:-r52_$(date +%Y%m%d_%H%M%S)}"
+MANIFEST="$OUT/${PREFIX_BASE}_manifest.csv"
+
+# ---------- 12 格映射（R4.2 核心：K × 模式 × 过滤） ----------
+cell_k() {  # → 噪点剂量 K（点/帧；36 点帧的 0/11/33/67%）
+  case "$1" in
+    A1|A2|A6b|A7b) echo "0" ;;
+    A3)            echo "4" ;;
+    A4|A6|A7|B1)   echo "12" ;;
+    A5|B2|B3)      echo "24" ;;
+    *)             echo "0" ;;
+  esac
+}
+
+cell_mode() {  # → 噪点位置模式（K=0 格无噪点，占位 "-"）
+  case "$1" in
+    A3|A4|A5|A6|A7) echo "uniform" ;;
+    B1|B2|B3)       echo "surface" ;;
+    A1|A2|A6b|A7b)  echo "-" ;;
+    *)              echo "-" ;;
+  esac
+}
+
+cell_ftag() {  # → 过滤消融标签（F0 全关 / F1 全开 / F2 仅时间域 / F3 仅 ror+sor）
+  case "$1" in
+    A1|B3)             echo "F0" ;;
+    A2|A3|A4|A5|B1|B2) echo "F1" ;;
+    A6|A6b)            echo "F2" ;;
+    A7|A7b)            echo "F3" ;;
+    *)                 echo "F1" ;;
+  esac
+}
+
+# F-tag → eval 六开关（全显式传参，不留 launch 默认值）
+ftag_args() {
+  case "$1" in
+    F0) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=false sor_enable:=false mcf_enable:=false" ;;
+    F1) echo "prefilter_enable:=true prefilter_mad_enable:=true ror_enable:=true temporal_enable:=true sor_enable:=true mcf_enable:=true" ;;
+    F2) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=true sor_enable:=false mcf_enable:=false" ;;
+    F3) echo "prefilter_enable:=false prefilter_mad_enable:=false ror_enable:=false temporal_enable:=false sor_enable:=true mcf_enable:=false" ;;
+    *) echo "prefilter_enable:=true prefilter_mad_enable:=true ror_enable:=true temporal_enable:=true sor_enable:=true mcf_enable:=true" ;;
+  esac
+}
+
+cell_nm() {  # → "n_random n_wander"（R4.2：n_random=K，n_wander=0）
+  echo "$(cell_k "$1") 0"
+}
+
+nominal_left() {  # 名义真值点 = N_PTS - K（仅记录，不作分析轴）
+  python3 -c "print(round($N_PTS - $1))"
+}
+
+cell_noise_args() {  # K>0 → gen 侧噪点注入参数；K=0 → 空串（不传任何 noise 注入参数）
+  local k mode
+  k="$(cell_k "$1")"
+  [ "$k" -eq 0 ] && { echo ""; return; }
+  mode="$(cell_mode "$1")"
+  echo "noise_enable:=true noise_mode:=$mode noise_per_frame:=$k noise_z_min:=$NOISE_Z_MIN noise_z_max:=$NOISE_Z_MAX noise_sigma_z:=$NOISE_SIGMA_Z"
+}
+
+# ---------- 全局状态 ----------
+CUR_PREFIX=""
+CUR_CELL=""
+C_LAUNCH_PID=""
+G_LAUNCH_PID=""
+SNAP_PID=""
+G_STARTED=0
+CSV_PIDS=""
+
+cleanup() {
+  local rc=$?
+  echo
+  echo "[cleanup] 停止实验（退出码 $rc）..."
+  stop_snapshot
+  stop_csv_recorders
+  [ -n "$C_LAUNCH_PID" ] && kill -9 "$C_LAUNCH_PID" 2>/dev/null
+  [ -n "$G_LAUNCH_PID" ] && kill -9 "$G_LAUNCH_PID" 2>/dev/null
+  pkill -9 -f "[w]ave_udp_eval.launch" 2>/dev/null
+  pkill -9 -f "[w]ave_pointcloud_udp_receiver" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction.py" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction_eval" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction_csv_logger" 2>/dev/null
+  if [ "$G_STARTED" = "1" ]; then
+    stop_generator
+  fi
+  # 只清本实例的 11399 master（绝不碰默认 master）
+  pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
+  pkill -9 -f "[r]oscore -p $GEN_MASTER_PORT" 2>/dev/null
+  sleep 2
+  echo "[cleanup] 残留: $(pgrep -cf '[w]ave_reconstruction|[w]ave_pointcloud|[w]ave_irregular_publisher_portable' || echo 0)"
+}
+
+# ---------- 本机生成端（独立 master :11399，UDP 5010/5011） ----------
+start_generator() {
+  local hs="$1" dir="$2" extra
+  extra="$(cell_noise_args "$CUR_CELL")"
+  cd "$TUT" || return 1
+  . "$ROOT/devel/setup.bash" 2>/dev/null
+  # shellcheck disable=SC2086
+  ROS_MASTER_URI="http://localhost:${GEN_MASTER_PORT}" \
+    setsid roslaunch chapter10_tutorials "$GEN_LAUNCH" \
+      hs:="$hs" dir_deg:="$dir" \
+      gen_length_x:="$GEN_LX" x_offset:="$GEN_XOFF" width_y:="$S_SIZE" \
+      n_points:="$N_PTS" \
+      ochi_lambda1:="$OCHI_L1" ochi_lambda2:="$OCHI_L2" \
+      ochi_tp_ratio:="$OCHI_RATIO" ochi_frac2:="$OCHI_FRAC2" \
+      n_components:="$N_COMP" \
+      holes_x_min:="-1.0" holes_x_max:="1.0" \
+      udp_port:=5010 udp_params_port:=5011 noise_seed:="$NOISE_SEED" \
+      $extra > "/tmp/${CUR_PREFIX}_gen.log" 2>&1 &
+  G_LAUNCH_PID=$!
+  G_STARTED=1
+}
+
+stop_generator() {
+  local rpid
+  rpid=$(pgrep -f "[w]ave_gen_local_r210\.launch" | head -1)
+  if [ -n "$rpid" ]; then
+    pkill -9 -P "$rpid" 2>/dev/null
+    kill -9 "$rpid" 2>/dev/null
+  fi
+  pkill -9 -f "[w]ave_irregular_publisher_r210" 2>/dev/null
+  G_STARTED=0
+}
+
+wait_for_generator() {
+  local timeout="${1:-60}" n=0
+  while [ "$n" -lt "$timeout" ]; do
+    if pgrep -f "[w]ave_gen_local_r210\.launch" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+    n=$((n + 2))
+  done
+  return 1
+}
+
+check_generator_alive() {
+  pgrep -f "[w]ave_gen_local_r210\.launch" >/dev/null 2>&1
+}
+
+# ---------- C 机重建栈（默认 master，c9 口径固定 9m 拟合窗） ----------
+ensure_rosmaster() {
+  if ! pgrep -f "[r]osmaster --core" >/dev/null 2>&1; then
+    echo "[init] 启动 C 机默认 rosmaster..."
+    nohup roscore > /tmp/roscore_r31.log 2>&1 &
+    sleep 6
+  fi
+}
+
+start_c_stack() {
+  local prefix="$1"
+  cd "$TUT" || return 1
+  . "$ROOT/devel/setup.bash" 2>/dev/null
+  # R3.4：点饥饿极限——点数门降至 1/1（用户指令；默认 30/15 会把稀疏帧全拒）
+  rosparam set /livox_wave_processor/min_points 1
+  rosparam set /livox_wave_processor/min_points_soft 1
+  # R3.4：潮位点门 50→1（直接改 wave_reconstruction.launch）+ 空间 SIG 探针点门 6→1
+  # 多帧积累已从代码删除（每帧直接处理；潮位/梯度/空间SIG 本就时间窗累积）
+  rosparam set /livox_wave_processor/tide_min_points 1
+  # R3.6：lse_spectrum 谱窗 120→300 s（用户指令：长窗降低 df、提高 Hm0/Tp 谱分辨率）
+  rosparam set /livox_wave_processor/lse_spec_window_sec 300.0
+  # R3.7：自适应双带边界 + 分带值发布（spec 2026-10-23-round37-adaptive-band）
+  rosparam set /livox_wave_processor/lse_spec_band_adaptive true
+  rosparam set /livox_wave_processor/lse_spec_tp_ratio 2.0
+  rosparam set /livox_wave_processor/lse_spec_band_halfwidth 1.35
+  rosparam set /livox_wave_processor/sig_probe_min_points 1
+  # R4.2：过滤六开关由 ftag_args 按格显式传入；探针省略 centers=自动 3×3 网格
+  setsid roslaunch chapter10_tutorials wave_udp_eval.launch \
+    csv_prefix:="$prefix" \
+    x_min:="-3.0" x_max:="3.0" y_min:="-3.0" y_max:="3.0" \
+    zc_probe_radii:="$PROBE_R" \
+    zc_probe_min_points:=1 dir_lse_buf_max:=250000 \
+    zc_probe_adaptive_enable:="$ADAPTIVE" \
+    udp_cloud_port:=5010 udp_params_port:=5011 \
+    rviz_enable:=false foxglove_enable:=false \
+    hs_apod_enable:="$LEGACY_ENABLE" zc_h13_cal_enable:="$LEGACY_ENABLE" \
+    $(ftag_args "$(cell_ftag "$CUR_CELL")") \
+    > "/tmp/${prefix}_launch.log" 2>&1 &
+  C_LAUNCH_PID=$!
+  # R3.7：轮首预热 90 s（4σ 参考链路建立）
+  echo "  预热 90 s（4σ 参考建立）..."
+  sleep 90
+}
+
+start_csv_recorders() {
+  local prefix="$1"
+  CSV_PIDS=""
+  local spec name topic
+  for spec in \
+    "probe_dir:/wave/probe_dir" \
+    "probe_grid:/wave/probe_grid_params" \
+    "grad_dir:/wave/grad_dir" \
+    "params_sig:/wave/params_sig" \
+    "params_hs_std:/wave/params_hs_std" \
+    "params_hs_ts:/wave/params_hs_ts" \
+    "params_tp_dual:/wave/params_tp_dual" \
+    "grid_stats:/wave/grid_stats" \
+    "probe_grid_spectrum:/wave/probe_grid_spectrum" \
+    "timing:/wave/reconstruction_timing" \
+    "dir_lse:/wave/dir_lse" \
+    "lse_spectrum:/wave/lse_spectrum" \
+    "lse_calib:/wave/lse_spec_calib" \
+    "spec_norm:/wave/probe_grid_spec_norm" \
+    "box_diag:/wave/probe_box_diag" \
+    "params_gen:/wave/summary_gen" ; do
+    name="${spec%%:*}"; topic="${spec#*:}"
+    rostopic echo -p "$topic" > "$OUT/${prefix}_${name}.csv" 2>/dev/null &
+    CSV_PIDS="$CSV_PIDS $!"
+  done
+}
+
+stop_csv_recorders() {
+  pkill -f "rostopic echo -p /wave" 2>/dev/null || true
+  CSV_PIDS=""
+}
+
+# ---------- 点云快照（SNAP_CELLS 白名单） ----------
+start_snapshot() {
+  local prefix="$1"
+  SNAP_PID=""
+  case " $SNAP_CELLS " in
+    *" $CUR_CELL "*) ;;
+    *) return 0 ;;
+  esac
+  nohup python3 -u "$TUT/scripts/snapshot_cloud_r210.py" \
+    --out "$OUT/${prefix}_snaps" --period 10 --max 45 \
+    > "/tmp/${prefix}_snap.log" 2>&1 &
+  SNAP_PID=$!
+}
+
+stop_snapshot() {
+  if [ -n "$SNAP_PID" ]; then
+    kill -9 "$SNAP_PID" 2>/dev/null
+    SNAP_PID=""
+  fi
+  pkill -f "[s]napshot_cloud_r210" 2>/dev/null || true
+}
+
+# ---------- 链路健康检查（真值列出现有限值才算通） ----------
+wait_for_cloud() {
+  local timeout="${1:-240}" n=0 rows
+  while [ "$n" -lt "$timeout" ]; do
+    if [ -f "$OUT/${CUR_PREFIX}_series.csv" ]; then
+      rows=$(python3 - "$OUT/${CUR_PREFIX}_series.csv" <<'PY' 2>/dev/null || echo 0
+import csv, sys
+try:
+    r = list(csv.DictReader(open(sys.argv[1])))
+except Exception:
+    print(0); raise SystemExit
+n = 0
+for x in r:
+    v = x.get("gen_hs_m", "")
+    if v not in ("", "nan", "NaN"):
+        n += 1
+print(n)
+PY
+)
+      if [ "${rows:-0}" -ge 3 ]; then
+        return 0
+      fi
+    fi
+    sleep 3
+    n=$((n + 3))
+  done
+  return 1
+}
+
+# ---------- 主流程 ----------
+main() {
+  mkdir -p "$OUT"
+
+  # DRYRUN：只打印每格参数串，零副作用（不 roscore/pkill/写盘）
+  if [ "$DRYRUN" = "1" ]; then
+    local cell k mode ftag
+    for cell in $CELLS; do
+      k="$(cell_k "$cell")"; mode="$(cell_mode "$cell")"; ftag="$(cell_ftag "$cell")"
+      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: gen: hs:=$COND_HS dir_deg:=$COND_DIR gen_length_x:=$GEN_LX x_offset:=$GEN_XOFF width_y:=$S_SIZE n_points:=$N_PTS holes_x_min:=-1.0 holes_x_max:=1.0 udp_port:=5010 udp_params_port:=5011 noise_seed:=$NOISE_SEED $(cell_noise_args "$cell")"
+      echo "[dryrun] $cell (K=$k mode=$mode ftag=$ftag) :: eval: x_min:=-3.0 x_max:=3.0 y_min:=-3.0 y_max:=3.0 zc_probe_radii:=$PROBE_R zc_probe_min_points:=1 dir_lse_buf_max:=250000 zc_probe_adaptive_enable:=$ADAPTIVE udp_cloud_port:=5010 udp_params_port:=5011 $(ftag_args "$ftag")"
+    done
+    return 0
+  fi
+
+  echo "================================================================"
+  echo " 第 4.2 轮：噪点注入 × 过滤消融 12 格（R4.1 口径 6×6 m / 36 点帧，UDP 5010-5011）"
+  echo "================================================================"
+  echo " 前缀基名 : $PREFIX_BASE"
+  echo " 生成端   : 本机 $GEN_LAUNCH（独立 master :$GEN_MASTER_PORT，UDP 回环 5010/5011）"
+  echo " 探针     : 3×3 自动网格 r=${PROBE_R} m（省略 centers 即自动），min_points=1，buf_max=250000"
+  echo " 每格     : 收敛 ${CONVERGE}s + 测量 ${MEASURE}s + 收尾 ${TAIL}s"
+  echo " 口径     : Hs=${COND_HS} m 固定，dir=${COND_DIR}°，$N_PTS 点/帧，噪点 K×模式×过滤 F0-F3"
+  echo " 矩阵     : ${CELLS}"
+  echo
+
+  if ss -ltn 2>/dev/null | grep -q ":$GEN_MASTER_PORT "; then
+    echo "[提示] 端口 $GEN_MASTER_PORT 已被占用（可能残留实例 master），先清理"
+    pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
+    sleep 1
+  fi
+  ensure_rosmaster
+
+  echo "idx,cell,n_random,n_wander,nominal_left,hs,dir,prefix,converge_sec,measure_sec,noise_k,noise_mode,filter_tag" > "$MANIFEST"
+
+  local idx=0
+  local total
+  total=$(echo $CELLS | wc -w)
+  local cell n_r n_m nl k mode ftag
+  echo "计划 $total 格"
+  echo
+
+  for cell in $CELLS; do
+    read -r n_r n_m <<< "$(cell_nm "$cell")"
+    nl="$(nominal_left "$n_r")"
+    k="$(cell_k "$cell")"; mode="$(cell_mode "$cell")"; ftag="$(cell_ftag "$cell")"
+    idx=$((idx + 1))
+    CUR_PREFIX="${PREFIX_BASE}_${cell}"
+    CUR_CELL="$cell"
+
+    echo "-------------------------------------------------------------"
+    echo "[$idx/$total] $CUR_PREFIX  Hs=$COND_HS dir=$COND_DIR  K=$k($mode) 过滤=$ftag 名义真值=$nl"
+    echo "-------------------------------------------------------------"
+    echo "$idx,$cell,$n_r,$n_m,$nl,$COND_HS,$COND_DIR,$CUR_PREFIX,$CONVERGE,$MEASURE,$k,$mode,$ftag" >> "$MANIFEST"
+
+    # 1) 本机生成实例（按格注入噪点；独立 master 自动拉起）
+    start_generator "$COND_HS" "$COND_DIR"
+    echo "[$idx] 生成端启动中（log=/tmp/${CUR_PREFIX}_gen.log）..."
+    if wait_for_generator 60; then
+      echo "[$idx] 生成进程确认 ✓"
+    else
+      echo "[$idx] ✗ 生成端未起来，跳过本格"
+      stop_generator
+      continue
+    fi
+    sleep 8
+    if ! check_generator_alive; then
+      echo "[$idx] ✗ 跳过本格（生成端启动失败）"
+      echo "----- 生成端日志尾部 -----"
+      tail -12 "/tmp/${CUR_PREFIX}_gen.log" 2>/dev/null
+      continue
+    fi
+
+    # 2) C 机接收 + 重建 + 评估（9m 拟合窗，3×3 自动探针网格）
+    start_c_stack "$CUR_PREFIX"
+    echo "[$idx] 重建栈已启动（PID $C_LAUNCH_PID）"
+    sleep 30
+    start_csv_recorders "$CUR_PREFIX"
+    echo "[$idx] CSV 记录器已挂载（$(echo $CSV_PIDS | wc -w) 路）"
+
+    # 3) 等链路通
+    if wait_for_cloud 240; then
+      echo "[$idx] 链路已通（真值已出现），进入测量窗（${RUN_SEC}s）"
+    else
+      echo "[$idx] ⚠ 240s 未收到有效真值（继续但数据可能无效）"
+    fi
+
+    # 3.5) 点云快照（SNAP_CELLS 白名单格）
+    start_snapshot "$CUR_PREFIX"
+
+    # 4) 测量窗
+    sleep "$RUN_SEC"
+
+    # 5) 收尾
+    echo "[$idx] 收尾..."
+    sleep "$TAIL"
+    stop_snapshot
+    stop_c_stack
+    stop_generator
+    sleep 5
+
+    local rows=0
+    if [ -f "$OUT/${CUR_PREFIX}_series.csv" ]; then
+      rows=$(wc -l < "$OUT/${CUR_PREFIX}_series.csv")
+    fi
+    echo "[$idx] 完成，series.csv 行数=$rows"
+  done
+
+  echo
+  echo "================================================================"
+  echo " 全部 $total 格完成"
+  echo "================================================================"
+  echo "数据：$OUT/${PREFIX_BASE}_*"
+  echo "清单：$MANIFEST"
+  return 0
+}
+
+stop_c_stack() {
+  stop_csv_recorders
+  if [ -n "$C_LAUNCH_PID" ]; then
+    kill -9 "$C_LAUNCH_PID" 2>/dev/null
+    C_LAUNCH_PID=""
+  fi
+  pkill -9 -f "[w]ave_udp_eval.launch" 2>/dev/null
+  pkill -9 -f "[w]ave_pointcloud_udp_receiver" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction.py" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction_eval" 2>/dev/null
+  pkill -9 -f "[w]ave_reconstruction_csv_logger" 2>/dev/null
+  sleep 3
+}
+
+N_CELLS=$(echo $CELLS | wc -w)
+WATCHDOG_SEC=$(( N_CELLS * SLOT_SEC + 900 ))
+if [ "$DRYRUN" != "1" ]; then
+(
+  sleep "$WATCHDOG_SEC"
+  echo "[watchdog] 超时 ${WATCHDOG_SEC}s，强制清理" >&2
+  pkill -9 -f "[w]ave_reconstruction" 2>/dev/null
+  pkill -9 -f "[w]ave_pointcloud_udp" 2>/dev/null
+  pkill -9 -f "[w]ave_gen_local_r210" 2>/dev/null
+  pkill -9 -f "[r]osmaster --core -p $GEN_MASTER_PORT" 2>/dev/null
+) &
+WATCHDOG_PID=$!
+trap cleanup EXIT INT TERM HUP
+fi
+
+main
+rc=$?
+if [ "$DRYRUN" != "1" ]; then
+  kill "$WATCHDOG_PID" 2>/dev/null
+fi
+exit $rc
