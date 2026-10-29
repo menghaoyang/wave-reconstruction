@@ -203,13 +203,31 @@ def build_summary(manifest, out_dir, prefix):
     另附 lse_hm0_err_pct = (lse_hm0 − hs_realized)/hs_realized × 100 供剂量曲线与报告直读。
     """
     rows = []
+    # R4.2 fix5：实现场参考自举——优先用本轮 clean F0 格实测 Hm0/名义（长峰实测
+    # 实现偏差 ≈ −1.9%；0.852 是 sp 短峰 cos² 特有值，不能跨线套用）；无数据回退
+    realized_factor = HS_REALIZED_FACTOR
+    realized_src = "fallback:1-0.148"
+    for m in manifest:
+        if str(m.get("noise_k", "")) == "0" and str(m.get("filter_tag", "")) == "F0":
+            _c = str(m.get("cell", "")).strip()
+            try:
+                _nom = float(m.get("hs", "nan"))
+                _lse = dc(_last_line(os.path.join(
+                    out_dir, "%s_%s_lse_spectrum.csv" % (prefix, _c))), 10)
+                if _lse and _lse == _lse and _nom == _nom and _nom > 0 and _lse[2] > 0:
+                    realized_factor = _lse[2] / _nom
+                    realized_src = "clean F0 格 %s 自举" % _c
+            except Exception:
+                pass
+            break
+    print("[fix5] hs_realized 参考因子 %.4f（%s）" % (realized_factor, realized_src))
     for m in manifest:
         cell = str(m.get("cell", "")).strip()
         try:
             hs_nom = float(m.get("hs", "nan"))
         except (TypeError, ValueError):
             hs_nom = float("nan")
-        hs_real = hs_nom * HS_REALIZED_FACTOR
+        hs_real = hs_nom * realized_factor
         lse = dc(_last_line(os.path.join(out_dir, "%s_%s_lse_spectrum.csv" % (prefix, cell))), 10)
         probe = dc(_last_line(os.path.join(out_dir, "%s_%s_probe_grid.csv" % (prefix, cell))), 5)
         row = {

@@ -171,9 +171,10 @@ assert abs(float(a5["lse_dir_deg"]) - 45.0) < 1e-6, "A5 lse dir 期望 45，实�
 assert abs(float(a5["probe_Hm0_m"]) - 0.31) < 1e-6, "A5 probe Hm0 期望 0.31，实际 %r" % a5["probe_Hm0_m"]
 assert abs(float(a1["probe_Hm0_m"]) - 0.40) < 1e-6, "A1 probe Hm0 期望 0.40，实际 %r" % a1["probe_Hm0_m"]
 assert abs(float(a5["probe_n_used"]) - 9.0) < 1e-6, "A5 n_used 期望 9，实际 %r" % a5["probe_n_used"]
-hs_real_exp = 0.5 * (1 - 0.148)
+# R4.2 fix5 自举语义：实现场因子 = clean F0 格（A1）实测 Hm0/名义 = 0.42/0.5 = 0.84
+hs_real_exp = 0.5 * 0.84
 assert abs(float(a5["hs_realized_m"]) - hs_real_exp) < 1e-6, \
-    "hs_realized=名义×(1−0.148) 期望 %r，实际 %r" % (hs_real_exp, a5["hs_realized_m"])
+    "hs_realized=名义×clean F0 自举因子(0.84) 期望 %r，实际 %r" % (hs_real_exp, a5["hs_realized_m"])
 print("[6] build_summary OK")
 
 print("verify_r42_postproc OK")
