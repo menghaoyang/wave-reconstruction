@@ -1601,6 +1601,9 @@ class LivoxWaveProcessor:
 		# R4.2：过滤链逐层计数（L4_*）；级关闭→记录链入口点数（直通语义）
 		_n_chain_in = int(b_points.shape[0])
 		_l4 = {"L4_mad": None, "L4_ror": None, "L4_temp": None, "L4_sor": None, "L4_mcf": None}
+		_l4_enabled = {"L4_mad": bool(self.prefilter_enable and self.prefilter_mad_enable),
+			"L4_ror": bool(self.ror_enable), "L4_temp": bool(self.temporal_enable),
+			"L4_sor": bool(self.sor_enable), "L4_mcf": bool(self.mcf_enable)}
 		b_points, reason_post, skips_post = apply_prefilter_mad(
 			b_points,
 			self.prefilter_enable,
@@ -1623,6 +1626,7 @@ class LivoxWaveProcessor:
 				rospy.logwarn_throttle(self.log_throttle_sec, "z 预过滤后无有效点，丢弃该帧")
 			elif reason_post == "mad_empty":
 				rospy.logwarn_throttle(self.log_throttle_sec, "MAD 过滤后无有效点，丢弃该帧")
+			# R4.2：早退帧不 bump 任何 L4_*（帧级丢弃不计层，丢失由既有日志可见）
 			return
 		# R4.2：L4_mad = MAD 级输出点数（该帧被丢弃则不记录）
 		_l4["L4_mad"] = int(len(b_points))
@@ -1667,11 +1671,13 @@ class LivoxWaveProcessor:
 			elif pts_filter.size > 0:
 				b_points = pts_filter
 			# else: 极罕见的全删退化，保持 b_points 原值
-		# R4.2：过滤链末尾统一上报 L4_*（级未启用/未命中→回退链入口点数，直通语义）
+		# R4.2：过滤链末尾统一上报 L4_*（三分：关闭级记入口数，启用级记输出数，启用但空集未执行记 0）
 		try:
 			from wave_layer_counters import LayerCounters
 			for _k4, _v4 in _l4.items():
-				LayerCounters.inst().bump(_k4, _v4 if _v4 is not None else _n_chain_in)
+				# R4.2：关闭级→直通记入口数；启用级未记录（输入空集未调用）→记 0
+				LayerCounters.inst().bump(_k4, _v4 if _v4 is not None
+					else (_n_chain_in if not _l4_enabled[_k4] else 0))
 		except Exception:
 			pass
 
