@@ -30,7 +30,13 @@
   <arg name="zc_probe_radii" default="1.5" />
   <!-- R3.12：显式探针盒心（空=自动=首帧点 bbox 中心，随机撒点下会随机偏离
        视场原点导致角部点出盒；"0.0,0.0" 固定盒心于视场中心，全覆盖） -->
-  <arg name="zc_probe_centers" default="0.0,0.0" />
+  <!-- R4.1 教训：此处默认曾为 "0.0,0.0"，会使自动 3×3 网格全程退化为原点单探针
+       （probe_grid n_total=1），多探针机制失效。故默认改为空：
+       - 空=按 zc_probe_grid_nx/ny 自动多探针网格（推荐）；
+       - 单探针实验请显式传 zc_probe_centers:="0.0,0.0"。
+       注意：roslaunch 不支持 arg:="" 空值赋值（会被静默忽略回退默认），
+       因此只能把默认值本身置空，不能靠传参置空。 -->
+  <arg name="zc_probe_centers" default="" />
 
   <arg name="foxglove_enable" default="false" />
 
@@ -47,6 +53,16 @@
   <arg name="sor_enable"      default="false" />
   <arg name="mcf_enable"      default="false" />
 
+  <!-- R4.2：预滤波与自适应探针透传（默认与 wave_reconstruction.launch 既有默认一致） -->
+  <arg name="prefilter_enable"         default="true" />
+  <arg name="prefilter_mad_enable"     default="true" />
+  <arg name="zc_probe_adaptive_enable" default="true" />
+  <arg name="zc_probe_min_points"      default="2" />
+
+  <!-- R4.2：接收器 UDP 端口透传（双实例并行实验时避免端口冲突） -->
+  <arg name="udp_cloud_port"  default="5000" />
+  <arg name="udp_params_port" default="5001" />
+
   <!-- 1) UDP 点云 + 真值接收 -->
   <!-- publish_stamp_source=now：点云 stamp 用**本机到达时刻**。
        跨机场景下 A 机时钟与本机可能不一致（实测 A 慢约 11.7 s），若沿用包内
@@ -54,6 +70,8 @@
        实测会导致 ZC 诊断在启动后无法再发布。用本机时钟彻底规避。 -->
   <include file="$(find chapter10_tutorials)/launch/wave_udp_receiver.launch">
     <arg name="publish_stamp_source" value="now" />
+    <arg name="cloud_port"  value="$(arg udp_cloud_port)" />
+    <arg name="params_port" value="$(arg udp_params_port)" />
   </include>
 
   <!-- 2) 重建端：无固定 -15° 变换 ⇒ rotation_deg=0；姿态补偿关闭（UDP 不传姿态角） -->
@@ -82,6 +100,10 @@
     <arg name="ror_enable" value="$(arg ror_enable)" />
     <arg name="sor_enable" value="$(arg sor_enable)" />
     <arg name="mcf_enable" value="$(arg mcf_enable)" />
+    <arg name="prefilter_enable" value="$(arg prefilter_enable)" />
+    <arg name="prefilter_mad_enable" value="$(arg prefilter_mad_enable)" />
+    <arg name="zc_probe_adaptive_enable" value="$(arg zc_probe_adaptive_enable)" />
+    <arg name="zc_probe_min_points" value="$(arg zc_probe_min_points)" />
   </include>
 
   <!-- 3) 评估端 + CSV（真值取 /wave/summary_gen，由接收端从 UDP 分量表换算） -->
