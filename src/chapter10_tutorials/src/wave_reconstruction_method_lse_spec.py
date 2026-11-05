@@ -164,7 +164,7 @@ def estimate_lse_spectrum(samples, window_sec=120.0, decim_hz=1.0,
                           rss_invalid=0.6, sigma_windows=5,
                           dir_decim_hz=5.0, dir_window_sec=90.0,
                           tp_ratio=2.0, band_halfwidth=1.35, band_adaptive=True,
-                          scan_coarse_decim=3):
+                          scan_coarse_decim=3, sigma_enable=True):
     """LSE 一体化：方向 + Hm0 + Tp + Tm01。
 
     R3.7：自适应双带边界——生成器 tp_auto=True 使 Tp1=5.1√Hs 随 Hs 变，固定带
@@ -335,11 +335,13 @@ def estimate_lse_spectrum(samples, window_sec=120.0, decim_hz=1.0,
 
     # σ_θ：跨窗 bootstrap —— R3.6 附录 A：用 **5 Hz × 90 s** 的 Stage A 数据
     # （1 Hz × 120 s 每段不足 40 点，实测给出 34.6°/69.3° 的荒谬值）
-    sigma = float("inf")
-    K = max(2, int(sigma_windows))
+    # R5.9：sigma_enable=False 时整段跳过（约占整体耗时 90%），sigma_deg 发 NaN。
+    # 本轮只要主浪向，不需要不确定度。
+    sigma = float("nan") if not sigma_enable else float("inf")
+    K = max(2, int(sigma_windows)) if sigma_enable else 0
     nA = int(tA.size)
-    seg = nA // K
-    if seg >= 24:
+    seg = (nA // K) if K > 0 else 0
+    if sigma_enable and seg >= 24:
         est = []
         for k in range(K):
             sl = slice(k * seg, (k + 1) * seg)
