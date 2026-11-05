@@ -33,6 +33,14 @@ PROBE_RADII=${PROBE_RADII:-1.0}
 PROBE_CENTERS=${PROBE_CENTERS:-}
 ZC_WINDOW=${ZC_WINDOW:-300.0}
 GRID_PERIOD=${GRID_PERIOD:-10.0}
+# SIG 探针：默认高斯点云探针在 1 点/m² 下每帧不足 1 点 → 序列被饿死。
+# 改用网格插值探针（同一物理量，估计路径不同），半径覆盖 ~1 个分格。
+SIG_USE_GRID=${SIG_USE_GRID:-true}
+SIG_RADIUS=${SIG_RADIUS:-2.0}
+SIG_SIGMA=${SIG_SIGMA:-1.0}
+# 时域 4σ：hs_4sigma_m（栅格）实测全程 nan，开启栅格分析只会降速（丢帧 3.7%），
+# 故关掉；时域 4σ 改用 hs_4sigma_ts_m（探针时序 4σ，实测 3.9 vs 真值 4.0）。
+ANALYZE_GRID=${ANALYZE_GRID:-false}
 DRYRUN=${DRYRUN:-0}
 RUN_PREFIX=${RUN_PREFIX:-"r59_$(date +%Y%m%d_%H%M%S)"}
 MAIN_LOG="/tmp/${RUN_PREFIX}_main.log"
@@ -129,7 +137,9 @@ run_cell() {
     "lse_spec_period 20.0" "lse_spec_window_sec 120.0" "lse_spec_dir_window_sec 90.0" \
     "lse_spec_scan_step_deg 6.0" "lse_spec_dir_decim_hz 2.0" "dir_lse_buf_max 12000" \
     "grad_dir_enable true" "zc_probe_dir_enable true" "lse_inline_fallback false" \
-    "probe_grid_period $GRID_PERIOD"; do
+    "probe_grid_period $GRID_PERIOD" \
+    "sig_probe_use_grid $SIG_USE_GRID" "sig_probe_radius $SIG_RADIUS" "sig_probe_sigma $SIG_SIGMA" \
+    "analyze_grid_enable $ANALYZE_GRID"; do
     ROS_MASTER_URI="$REC_URI" rosparam set "/livox_wave_processor/${setting% *}" "${setting#* }" 2>/dev/null || true
   done
 
