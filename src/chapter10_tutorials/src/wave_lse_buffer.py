@@ -13,6 +13,18 @@ import collections
 import numpy as np
 
 
+def lse_should_run(t_latest, last_t, period):
+    """工作线程节拍判定：按**仿真时间**（缓冲最新时间戳）判断是否到了下一轮估计。
+
+    5× 快进时钟下墙钟只有 1/5，用时间戳而不是墙钟才能保持"每 period 仿真秒一次"。
+    """
+    if t_latest is None:
+        return False
+    if last_t is None:
+        return True
+    return (float(t_latest) - float(last_t)) >= max(0.0, float(period))
+
+
 class LseFrameBuffer:
     """按帧存储的滚动缓冲，输出 (N,4) 的 (t,x,y,z) 矩阵。
 
@@ -78,6 +90,13 @@ class LseFrameBuffer:
 
     def __len__(self):
         return self._rows
+
+    @property
+    def latest_t(self):
+        """最新一帧的时间戳；空缓冲返回 None。用于工作线程按仿真时间定节拍。"""
+        if not self._frames:
+            return None
+        return float(self._frames[-1][0])
 
     @property
     def span_sec(self):

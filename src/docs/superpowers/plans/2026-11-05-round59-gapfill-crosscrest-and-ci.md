@@ -30,7 +30,7 @@
 
 ---
 
-## Task 1: LSE 帧缓冲模块（可单测，无 ROS 依赖）
+## Task 1: LSE 帧缓冲模块（可单测，无 ROS 依赖） ✅ 已完成（7 测全绿）
 
 **Files:**
 - Create: `src/chapter10_tutorials/src/wave_lse_buffer.py`
@@ -58,7 +58,7 @@ class LseFrameBuffer:
 - [ ] 同上测试 → 通过。
 - [ ] 提交。
 
-## Task 2: 缓冲解耦与抽帧接入节点
+## Task 2: 缓冲解耦与抽帧接入节点 ✅ 已完成（接线测试锁定）
 
 **Files:**
 - Modify: `src/chapter10_tutorials/src/wave_reconstruction.py`（约 1516 行附近）
@@ -73,7 +73,7 @@ class LseFrameBuffer:
 - [ ] 手工核对：`grep -n "_dir_lse_buf" wave_reconstruction.py` 无残留。
 - [ ] 提交。
 
-## Task 3: `sigma_enable` 参数
+## Task 3: `sigma_enable` 参数 ✅ 已完成（3 测全绿）
 
 **Files:**
 - Modify: `src/chapter10_tutorials/src/wave_reconstruction_method_lse_spec.py`
@@ -88,7 +88,7 @@ class LseFrameBuffer:
 - [ ] 通过；并在节点里透传 `~lse_spec_sigma_enable`。
 - [ ] 提交。
 
-## Task 4: LSE 工作线程
+## Task 4: LSE 工作线程 ✅ 已完成（代码+接线测试；待 P0 实测）
 
 **Files:**
 - Modify: `src/chapter10_tutorials/src/wave_reconstruction.py`

@@ -61,6 +61,14 @@ class LseFrameBufferTests(unittest.TestCase):
         self.assertFalse(buf.append(2.0, np.zeros((4, 2))))
         self.assertEqual(len(buf), 0)
 
+    def test_latest_t_tracks_newest_kept_frame(self):
+        buf = LseFrameBuffer(keep_sec=10.0, max_rows=10000, decim_sec=0.5)
+        self.assertIsNone(buf.latest_t)
+        buf.append(1.0, frame(1.0, n=2))
+        buf.append(1.2, frame(1.2, n=2))   # 被抽帧丢弃
+        buf.append(1.5, frame(1.5, n=2))
+        self.assertAlmostEqual(buf.latest_t, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

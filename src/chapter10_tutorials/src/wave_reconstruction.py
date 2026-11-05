@@ -40,6 +40,7 @@ from wave_reconstruction_method_fft import (
 	_gradient_structure_tensor,
 	_gradient_structure_tensor_raw,
 )
+from wave_lse_buffer import LseFrameBuffer, lse_should_run
 from wave_reconstruction_preprocess import (
 	PrefilterDecisionState,
 	PrefilterDirtyConfig,
@@ -922,6 +923,8 @@ class LivoxWaveProcessor:
 		self.zc_min_period = float(rospy.get_param("~zc_min_period", 2.5))  # 最小周期
 		self.zc_max_period = float(rospy.get_param("~zc_max_period", 20.0))  # 最大周期
 		self.zc_smooth_window = int(rospy.get_param("~zc_smooth_window", 3))  # 序列平滑窗口
+		self.zc_smooth_window_sec = float(rospy.get_param("~zc_smooth_window_sec", 0.0))
+		self.zc_extrema_interp_enable = bool(rospy.get_param("~zc_extrema_interp_enable", False))
 		self.zc_tp_mean_coeff = float(rospy.get_param("~zc_tp_mean_coeff", 1.2))  # Tp = 平均零上跨周期 * 系数
 		self.zc_min_waves = int(rospy.get_param("~zc_min_waves", 20))  # 发布前最小有效波数
 		self.zc_min_waves_adaptive = bool(rospy.get_param("~zc_min_waves_adaptive", True))  # 是否按海况自适应最小波数
@@ -959,6 +962,18 @@ class LivoxWaveProcessor:
 		self.probe_grid_period = float(rospy.get_param("~probe_grid_period", 10.0))
 		self.probe_grid_min_points = int(rospy.get_param("~probe_grid_min_points", 2))
 		self.probe_grid_series_mode = str(rospy.get_param("~probe_grid_series_mode", "median"))
+		# R5.0 集合谱估计器口径（详见 wave_reconstruction_method_probe_grid._probe_spectrum）
+		# level_mode=variance：Hm0 由探针序列集合方差定标（Parseval 恒等），
+		#   消除"单段周期图 + 4√m̂0 凹性"造成的 −5%~−29% 系统性低估；
+		#   置 spectral 可回退旧行为做 A/B 对照
+		self.probe_grid_spec_level_mode = str(
+			rospy.get_param("~probe_grid_spec_level_mode", "variance")
+		)
+		# 窗型：默认 hann 单锥度。能量与形状解耦后窗型对 Hm0 无影响，
+		# 而形状（Tp）需要最低泄漏 + 最窄主瓣（tukey/多锥度会使双峰谷底抬高、Tp 漂移）
+		self.probe_grid_spec_window = str(rospy.get_param("~probe_grid_spec_window", "hann"))
+		# 正弦多锥度个数：>1 仅在 level_mode=spectral 时值得启用
+		self.probe_grid_spec_tapers = int(rospy.get_param("~probe_grid_spec_tapers", 1))
 		self.probe_grid_state = {}
 		self.pub_params_zc = rospy.Publisher(
 			"/wave/params_zc", Float32MultiArray, queue_size=1
@@ -988,8 +1003,10 @@ class LivoxWaveProcessor:
 		self.dir_lse_fmin = float(rospy.get_param("~dir_lse_fmin", 0.03))
 		self.dir_lse_fmax = float(rospy.get_param("~dir_lse_fmax", 0.50))
 		self.dir_lse_nfreq = int(rospy.get_param("~dir_lse_nfreq", 48))
+		# R5.9：LSE 帧缓冲改为“按帧存储 + 入库抽帧 + 行上限”，由工作线程消费；
+		# dir_lse 旧内联路径仍用 _dir_lse_buf（仅在 dir_lse_enable=true 时生效）。
 		self._dir_lse_buf = deque()
-		self._dir_lse_buf_max = int(rospy.get_param("~dir_lse_buf_max", 20000))
+		self._dir_lse_buf_max = int(rospy.get_param("~dir_lse_buf_max", 12000))
 		self._last_dir_lse_time = None
 		self.last_dir_lse_deg = float("nan")
 		self.last_dir_lse_sigma = float("nan")
@@ -1013,7 +1030,20 @@ class LivoxWaveProcessor:
 		self.lse_spec_tp_ratio = float(rospy.get_param("~lse_spec_tp_ratio", 2.0))
 		self.lse_spec_band_halfwidth = float(rospy.get_param("~lse_spec_band_halfwidth", 1.35))
 		self.lse_spec_band_adaptive = bool(rospy.get_param("~lse_spec_band_adaptive", True))
+		self.lse_spec_sigma_enable = bool(rospy.get_param("~lse_spec_sigma_enable", True))
+		self.lse_spec_scan_step_deg = float(rospy.get_param("~lse_spec_scan_step_deg", 3.0))
+		self.lse_spec_golden_tol_deg = float(rospy.get_param("~lse_spec_golden_tol_deg", 0.1))
 		self._last_lse_spec_time = None
+		# R5.9：LSE 专用帧缓冲 + 工作线程（帧回调只 append，估计不在回调里）
+		self._lse_buf = LseFrameBuffer(
+			keep_sec=max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0,
+			max_rows=self._dir_lse_buf_max,
+			decim_sec=(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0)
+		self._lse_stop = threading.Event()
+		self._lse_thread = None
+		self.last_lse_ms = float("nan")
+		# 兼容开关：true 时仍走旧的回调内联路径（默认关闭，避免双算）
+		self._lse_inline_fallback = bool(rospy.get_param("~lse_inline_fallback", False))
 		self._hs_4sigma_ref = float("nan")
 		self._lse_k_buf = deque()
 		self._lse_k_med = float("nan")
@@ -1024,6 +1054,11 @@ class LivoxWaveProcessor:
 		self.pub_lse_calib = rospy.Publisher(
 			"/wave/lse_spec_calib", Float32, queue_size=1
 		)
+		# R5.9：启动 LSE 工作线程（daemon；异常不得拖垮节点）
+		if self.lse_spec_enable or self.dir_lse_enable:
+			self._lse_thread = threading.Thread(
+				target=self._lse_worker, name="lse_worker", daemon=True)
+			self._lse_thread.start()
 		# /wave/lse_spec_calib: k = Hm0_lse / Hm0_4sigma（仅诊断，不参与估计）
 		# R3.6：归一化波浪谱给面板（S/S_max，0–0.5 Hz，双峰可见）
 		self.pub_probe_grid_spec_norm = rospy.Publisher(
@@ -1522,6 +1557,14 @@ class LivoxWaveProcessor:
 						self._dir_lse_buf.popleft()
 			except Exception:
 				pass
+		# R5.9：LSE 谱独立缓冲（dir_lse 关闭时也必须有输入；按帧存储+抽帧+限行）
+		if self.lse_spec_enable:
+			try:
+				_t_lse_spec = float(msg.header.stamp.to_sec())
+				if _t_lse_spec > 0.0:
+					self._lse_buf.append(_t_lse_spec, points)
+			except Exception:
+				pass
 		# 2) 先做 x 过滤，再得到 rotated；若启用补偿，再在 rotated 基础上生成 compensated
 		rotated, compensated, xfiltered, reason_rot, skips = preprocess_points(
 			points,
@@ -1891,7 +1934,7 @@ class LivoxWaveProcessor:
 					rospy.logwarn_throttle(self.log_throttle_sec,
 										   "[wave][dir_lse] 估计失败: %s", _e)
 		# R3.6：lse_spectrum 一体化（方向 + Hm0 + Tp + Tm01；解析归一）
-		if self.lse_spec_enable and self._dir_lse_buf:
+		if self._lse_inline_fallback and self.lse_spec_enable and self._dir_lse_buf:
 			if (self._last_lse_spec_time is None
 					or (_t_lse_now - self._last_lse_spec_time) >= self.lse_spec_period):
 				self._last_lse_spec_time = _t_lse_now
@@ -2726,6 +2769,8 @@ class LivoxWaveProcessor:
 			zc_hs_tdsig_enable=self.hs_tdsig_enable,
 			zc_hs_tdsig_top_frac=self.hs_tdsig_top_frac,
 			pub_params_hs_tdsig=self.pub_params_hs_tdsig,
+			zc_smooth_window_sec=self.zc_smooth_window_sec,
+			zc_extrema_interp_enable=self.zc_extrema_interp_enable,
 		)
 		self._publish_zc_probe_diagnostics()
 		if result is not None:
@@ -2803,6 +2848,7 @@ class LivoxWaveProcessor:
 		# update_probe_grid 内部 last_compute 按 probe_grid_period 节流
 		series_list = None
 		n_total = 0
+		spec_diag = {}
 		if self.zc_enable and isinstance(self.zc_series, dict):
 			cand = self.zc_series.get("probe_series")
 			if isinstance(cand, list) and len(cand) >= 1:  # R3.4：门 3→1（点饥饿极限定标，单探针允许；原 ≥3）
@@ -2820,7 +2866,13 @@ class LivoxWaveProcessor:
 			rospy.loginfo_throttle(10.0, "[r32diag] ZC序列 len=%s span=%s", _lns, _spns)
 
 			result = _probe_spectrum(
-				series_list, self.zc_min_period, self.zc_max_period
+				series_list,
+				self.zc_min_period,
+				self.zc_max_period,
+				window=self.probe_grid_spec_window,
+				n_tapers=self.probe_grid_spec_tapers,
+				level_mode=self.probe_grid_spec_level_mode,
+				diag=spec_diag,
 			)
 			tm = mean_upcrossing_period(series_list, self.zc_min_period, self.zc_max_period)
 		else:
@@ -2837,6 +2889,9 @@ class LivoxWaveProcessor:
 				compute_period=self.probe_grid_period,
 				min_period=self.zc_min_period,
 				max_period=self.zc_max_period,
+				spec_window=self.probe_grid_spec_window,
+				spec_tapers=self.probe_grid_spec_tapers,
+				spec_level_mode=self.probe_grid_spec_level_mode,
 			)
 			tm = None
 			if isinstance(self.probe_grid_state, dict):
@@ -2848,6 +2903,23 @@ class LivoxWaveProcessor:
 		self.last_probe_grid_compute = t_now
 		if result is None:
 			return
+		if spec_diag:
+			# 谱能量采集率：原始谱 Hm0 / 方差锚定 Hm0。稳态应 ≈1；
+			# 持续 <0.95 说明谱链路丢能量（段数少/窗过强/缓存未收敛），可直接作健康指标
+			rospy.loginfo_throttle(
+				20.0,
+				"[PROBESPEC] level=%s hm0=%.3f spec_raw=%.3f var_raw=%.3f cap=%.3f "
+				"n_periodogram=%d n_probes_spec=%d n_probes_energy=%d seg=%.0fs",
+				str(spec_diag.get("level_mode")),
+				float(result[0]),
+				float(spec_diag.get("hm0_spec_raw", float("nan"))),
+				float(spec_diag.get("hm0_var_raw", float("nan"))),
+				float(spec_diag.get("capture_ratio", float("nan"))),
+				int(spec_diag.get("n_periodograms", 0)),
+				int(spec_diag.get("n_probes_spec", 0)),
+				int(spec_diag.get("n_probes_energy", 0)),
+				float(spec_diag.get("seg_sec", 0.0)),
+			)
 		hm0, tp, n_used, freqs, spec = result
 		msg = Float32MultiArray()
 		msg.layout.dim = [
@@ -2855,6 +2927,28 @@ class LivoxWaveProcessor:
 		]
 		msg.data = [float(hm0), float(tp), float(tm) if tm is not None else float("nan"), float(n_used), float(n_total)]
 		self.pub_probe_grid_params.publish(msg)
+		# ★ 谱未成形时（如自适应段长不足 / 缓存未满）**只发布能量口径**，
+		#   跳过全部谱话题（空数组会让下游绘制与 Tm01 计算出错）。
+		if freqs is None or np.asarray(freqs).size < 4 or spec is None \
+				or np.asarray(spec).size < 4:
+			if spec_diag:
+				_msg_sd0 = Float32MultiArray()
+				_msg_sd0.layout.dim = [
+					MultiArrayDimension(
+						label="Hm0_m,Hm0_spec_raw_m,capture_ratio,n_periodogram,n_probes_spec,seg_sec",
+						size=6, stride=6,
+					)
+				]
+				_msg_sd0.data = [
+					float(hm0), float("nan"), float("nan"), 0.0,
+					float(n_used), float("nan"),
+				]
+				if not hasattr(self, "pub_probe_spec_diag") or self.pub_probe_spec_diag is None:
+					self.pub_probe_spec_diag = rospy.Publisher(
+						"/wave/probe_spec_diag", Float32MultiArray, queue_size=2
+					)
+				self.pub_probe_spec_diag.publish(_msg_sd0)
+			return
 		# R3.2：谱平均周期 Tm01 = m0/m1（Foxglove 周期面板/口径补全），独立小话题不动既有 schema
 		df_spec = float(freqs[1] - freqs[0]) if freqs.size > 1 else 1e-3
 		m0_all = float(np.sum(spec) * df_spec)
@@ -2891,6 +2985,33 @@ class LivoxWaveProcessor:
 		]
 		msg_sp.data = [float(v) for v in freqs] + [float(v) for v in spec]
 		self.pub_probe_grid_spectrum.publish(msg_sp)
+		# R5.0：集合谱估计器诊断（单趟实验即可对 variance / spectral 两口径做同源 A/B）
+		# [Hm0_pub, Hm0_spec_raw, capture_ratio, n_periodogram, n_probes_spec, seg_sec]
+		#   Hm0_pub      = 发布口径（默认 variance = 4·√(跨探针方差中位数)）
+		#   Hm0_spec_raw = 原始谱积分口径（= 旧行为，用于对照与回归）
+		#   capture_ratio= Hm0_spec_raw / Hm0_pub，谱链路采能率（稳态≈1）
+		if spec_diag:
+			_msg_sd = Float32MultiArray()
+			_msg_sd.layout.dim = [
+				MultiArrayDimension(
+					label="Hm0_m,Hm0_spec_raw_m,capture_ratio,n_periodogram,n_probes_spec,seg_sec",
+					size=6,
+					stride=6,
+				)
+			]
+			_msg_sd.data = [
+				float(hm0),
+				float(spec_diag.get("hm0_spec_raw", float("nan"))),
+				float(spec_diag.get("capture_ratio", float("nan"))),
+				float(spec_diag.get("n_periodograms", 0)),
+				float(spec_diag.get("n_probes_spec", 0)),
+				float(spec_diag.get("seg_sec", 0.0)),
+			]
+			if not hasattr(self, "pub_probe_spec_diag") or self.pub_probe_spec_diag is None:
+				self.pub_probe_spec_diag = rospy.Publisher(
+					"/wave/probe_spec_diag", Float32MultiArray, queue_size=2
+				)
+			self.pub_probe_spec_diag.publish(_msg_sd)
 		msg_psd = Float32MultiArray()
 		# R3.4：面板显示裁剪 0–0.5 Hz——10 Hz 满采样下 n_seg=1200 → 601 bin（到 5 Hz），
 		# 波峰只占 x 轴左缘 3%，线性坐标视觉上"无数据"；裁剪后波峰占 10–26%
@@ -3329,7 +3450,96 @@ class LivoxWaveProcessor:
 			return False
 		return abs((ref_stamp - data_stamp).to_sec()) <= max(0.0, float(slop))
 
+	def _lse_publish_spec(self, _r6) -> None:
+		"""R5.9：发布 /wave/lse_spectrum 与标定诊断（由工作线程调用）。"""
+		if not _r6.get("valid"):
+			return
+		_m6 = Float32MultiArray()
+		_m6.layout.dim = [
+			MultiArrayDimension(
+				label="dir_deg,sigma_deg,hm0_m,tp_s,tm01_s,rss_norm,n_samples,span_sec,tp_wind_a,tp_swell_a",
+				size=10, stride=10)
+		]
+		_m6.data = [
+			float(_r6["dir_deg"]), float(_r6["sigma_deg"]),
+			float(_r6["hm0_m"]), float(_r6["tp_s"]),
+			float(_r6["tm01_s"]), float(_r6["rss_norm"]),
+			float(_r6["n_samples"]), float(_r6["span_sec"]),
+			float(_r6["tp_wind_a"]), float(_r6["tp_swell_a"]),
+		]
+		self.pub_lse_spectrum.publish(_m6)
+		_h4 = float(self._hs_4sigma_ref)
+		if _h4 == _h4 and _h4 > 0.0 and _r6["hm0_m"] == _r6["hm0_m"]:
+			_k = float(_r6["hm0_m"] / _h4)
+			self._lse_k_buf.append(_k)
+			while len(self._lse_k_buf) > 20:
+				self._lse_k_buf.popleft()
+			self._lse_k_med = float(np.median(list(self._lse_k_buf)))
+			self.pub_lse_calib.publish(Float32(data=_k))
+			if len(self._lse_k_buf) >= 5 and abs(self._lse_k_med - 1.0) > 0.10:
+				rospy.logwarn_throttle(
+					30.0, "[wave][lse_calib] k=%.3f 偏离 1 超过 10%%（中位 %.3f，%d 窗）",
+					_k, self._lse_k_med, len(self._lse_k_buf))
+		rospy.loginfo_throttle(
+			self.log_throttle_sec,
+			"[wave][lse_spec] θ=%.2f° Hm0=%.2f Tp=%.2f Tm01=%.2f (Tp_sw=%.2f Tp_wd=%.2f) rss=%.3f n=%d",
+			_r6["dir_deg"], _r6["hm0_m"], _r6["tp_s"], _r6["tm01_s"],
+			_r6.get("tp_swell_s", float("nan")), _r6.get("tp_wind_s", float("nan")),
+			_r6["rss_norm"], _r6["n_samples"])
+
+	def _lse_worker(self) -> None:
+		"""R5.9：LSE 独立工作线程。
+
+		周期用**仿真时间**度量（比较缓冲最新时间戳），因此 5× 快进时钟下依旧
+		每 "lse_spec_period 仿真秒" 出一次结果。回调线程不再承担估计成本。
+		"""
+		from wave_reconstruction_method_lse_spec import estimate_lse_spectrum
+		period = max(0.5, float(self.lse_spec_period))
+		last_t = None
+		while not self._lse_stop.is_set():
+			try:
+				t_latest = self._lse_buf.latest_t
+				if not lse_should_run(t_latest, last_t, period):
+					self._lse_stop.wait(0.05)
+					continue
+				last_t = t_latest
+				snap = self._lse_buf.snapshot()
+				if snap.shape[0] < 64:
+					self._lse_stop.wait(0.05)
+					continue
+				_t0 = time.perf_counter()
+				_r6 = estimate_lse_spectrum(
+					snap, window_sec=self.lse_spec_win_sec,
+					decim_hz=self.lse_spec_decim_hz,
+					fmin=self.lse_spec_fmin, fmax=self.lse_spec_fmax,
+					taper=self.lse_spec_taper,
+					scan_step_deg=self.lse_spec_scan_step_deg,
+					golden_tol_deg=self.lse_spec_golden_tol_deg,
+					rss_invalid=self.lse_spec_rss_invalid,
+					dir_decim_hz=self.lse_spec_dir_decim_hz,
+					dir_window_sec=self.lse_spec_dir_win_sec,
+					tp_ratio=self.lse_spec_tp_ratio,
+					band_halfwidth=self.lse_spec_band_halfwidth,
+					band_adaptive=self.lse_spec_band_adaptive,
+					sigma_enable=self.lse_spec_sigma_enable)
+				self.last_lse_ms = (time.perf_counter() - _t0) * 1000.0
+				rospy.loginfo_throttle(
+					self.log_throttle_sec,
+					"[wave][lse_worker] 单次 %.0f ms, 缓冲 %d 行",
+					self.last_lse_ms, len(self._lse_buf))
+				self._lse_publish_spec(_r6)
+			except Exception as _exc:
+				rospy.logwarn_throttle(10.0, "[wave][lse_worker] %s", _exc)
+				self._lse_stop.wait(0.5)
+
 	def _on_shutdown(self) -> None:
+		try:
+			self._lse_stop.set()
+			self._lse_stop.wait(0.01)
+			if self._lse_thread is not None:
+				self._lse_thread.join(timeout=1.0)
+		except Exception:
+			pass
 		self.stage_b_stop.set()
 		self.stage_b_event.set()
 		self.stage_c_stop.set()
