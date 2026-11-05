@@ -32,10 +32,11 @@ class ConfidenceIntervalTests(unittest.TestCase):
         half = 2.776445105 * (sum((v - mean) ** 2 for v in vals) / 4) ** 0.5 / math.sqrt(5)
         self.assertAlmostEqual(hi - mean, half, places=5)
 
-    def test_insufficient_seeds(self):
+    def test_single_seed_reports_point_estimate_only(self):
         mean, lo, hi, n = ci95([3.0])
-        self.assertTrue(math.isnan(mean))
         self.assertEqual(n, 1)
+        self.assertAlmostEqual(mean, 3.0)
+        self.assertTrue(math.isnan(lo) and math.isnan(hi))
 
     def test_ignores_nan(self):
         mean, _, _, n = ci95([1.0, float("nan"), 3.0])

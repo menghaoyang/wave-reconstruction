@@ -145,8 +145,10 @@ def median_echo_window(rows, index, lo, hi, sim_t0=None, sim_t1=None):
 
 def ci95(values):
     vals = [v for v in values if math.isfinite(v)]
-    if len(vals) < 2:
-        return (float("nan"), float("nan"), float("nan"), len(vals))
+    if not vals:
+        return (float("nan"), float("nan"), float("nan"), 0)
+    if len(vals) == 1:
+        return (vals[0], float("nan"), float("nan"), 1)
     mean = statistics.mean(vals)
     sd = statistics.stdev(vals)
     tcrit = T95.get(len(vals) - 1, T95[10])
