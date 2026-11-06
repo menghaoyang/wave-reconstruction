@@ -69,7 +69,7 @@ stop_all() {
   sleep 1
 }
 
-wait_sim() { sleep "$(awk "BEGIN{printf \"%.2f\", $1/$SPEED}")"; }
+wait_sim() { sleep "$(awk "BEGIN{printf \"%.2f\", $1/$2}")"; }
 
 run_cell() {
   local tag=$1 hs=$2 dlist=$3 dur=$4 seed=$5 clock=$6
@@ -118,7 +118,7 @@ run_cell() {
     ochi_lambda1:=1.5 ochi_lambda2:=3.0 ochi_tp_ratio:=2.0 ochi_frac2:=0.35 n_components:=10 \
     udp_ip:=127.0.0.1 udp_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" \
     > "/tmp/${prefix}_gen.log" 2>&1 < /dev/null &
-  wait_sim "$SIM_WARMUP"
+  wait_sim "$SIM_WARMUP" "$speed"
 
   local setting
   for setting in \
@@ -140,6 +140,7 @@ run_cell() {
     zc_probe_radii:=1.0 zc_probe_centers:="" \
     zc_probe_adaptive_enable:=false zc_probe_min_points:=1 \
     zc_smooth_window:=3 zc_smooth_window_sec:=0.0 zc_extrema_interp_enable:=false \
+    prefilter_enable:=false prefilter_mad_enable:=false \
     rviz_enable:=false foxglove_enable:=false hs_apod_enable:=false zc_h13_cal_enable:=false \
     > "/tmp/${prefix}_launch.log" 2>&1 < /dev/null &
   sleep 4
@@ -158,7 +159,7 @@ run_cell() {
     > "$OUT/${prefix}_gen_components.csv" 2> "/tmp/${prefix}_gencomp.err" &
   pids="$pids $!"
 
-  wait_sim "$SIM_MEASURE"
+  wait_sim "$SIM_MEASURE" "$speed"
   for p in $pids; do kill -INT "$p" 2>/dev/null; done
   sleep 1
   for p in $pids; do kill -TERM "$p" 2>/dev/null; done
