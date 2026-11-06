@@ -104,6 +104,36 @@ def find_knee(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
     return float(xs[best_i]) if best_i > 0 else None
 
 
+def median_ci_diff(a: Sequence[float], b: Sequence[float], reps: int = 400,
+                    seed: int = 0) -> Tuple[float, float, float, int]:
+    """两组样本的**中位数差**与 95% CI（自助法，固定种子可复现）。
+
+    与稳态表保持同一统计量（中位数），避免"表里是 0.5x、Δ 是 1.5x"的口径错配。
+    返回 ``(diff, ci_low, ci_high, n_min)``。
+    """
+    import random
+
+    va = [float(v) for v in a if v is not None and math.isfinite(float(v))]
+    vb = [float(v) for v in b if v is not None and math.isfinite(float(v))]
+    if not va or not vb:
+        nan = float("nan")
+        return nan, nan, nan, 0
+    diff = statistics.median(va) - statistics.median(vb)
+    if len(va) < 2 or len(vb) < 2:
+        return diff, diff, diff, min(len(va), len(vb))
+    rng = random.Random(seed)
+    boots: List[float] = []
+    na, nb = len(va), len(vb)
+    for _ in range(max(50, int(reps))):
+        sa = [va[rng.randrange(na)] for _ in range(na)]
+        sb = [vb[rng.randrange(nb)] for _ in range(nb)]
+        boots.append(statistics.median(sa) - statistics.median(sb))
+    boots.sort()
+    lo = boots[int(0.025 * (len(boots) - 1))]
+    hi = boots[int(0.975 * (len(boots) - 1))]
+    return diff, lo, hi, min(na, nb)
+
+
 def bin_stats(xs: Sequence[float], ys: Sequence[float], edges: Sequence[float]
               ) -> List[Tuple[float, float, int]]:
     """按 ``xs`` 的区间分箱后取 ``ys`` 的中位数。
@@ -234,6 +264,68 @@ def _rows_in(t: Sequence[float], a: float, b: float) -> List[int]:
     return [i for i, v in enumerate(t) if a <= v < b]
 
 
+def _collect_steady(root: str, prefix: str, skip: float):
+    """收集 ``{(tag, seg, 口径): (L, errs)}``，供 Δ_switch 对比。"""
+    out = {}
+    manifest = os.path.join(root, "wave_eval", f"{prefix}_manifest.csv")
+    if not os.path.exists(manifest):
+        return out
+    for row in _read_manifest(manifest):
+        tag, lengths = row["tag"], _parse_lengths(row["domain"])
+        base = os.path.join(root, "wave_eval", f"{prefix}_{tag}")
+        comps = read_components(base + "_gen_components.csv")
+        if not comps or not lengths:
+            continue
+        header, body = _read_csv(base + "_series.csv")
+        t = _column(header, body, "t_sec")
+        if not t:
+            continue
+        duration = float(row["duration"])
+        bounds = (segment_bounds(0.0, duration, len(lengths)) if duration > 0
+                  else [(0.0, float("inf"))])
+        for seg, (a, b) in enumerate(bounds):
+            L = lengths[min(seg, len(lengths) - 1)]
+            h13_true, sig4_true = truth_pair(comps, L)
+            idx = _rows_in(t, float(a) + skip, float(b))
+            if not idx:
+                continue
+            for label, col, ref in CALIBERS:
+                series = _column(header, body, col)
+                ref_val = sig4_true if ref == "sigma4" else h13_true
+                if not series or not ref_val:
+                    continue
+                errs = [series[i] / ref_val - 1.0 for i in idx
+                        if math.isfinite(series[i])]
+                if errs:
+                    out[(tag, seg, label)] = (L, errs)
+    return out
+
+
+def delta_report(root: str, cell_prefix: str, cont_prefix: str, skip: float,
+                 out=print) -> int:
+    """Δ_switch = 连续臂分段稳态 − 同视场单格稳态（消除估计器固有偏差）。"""
+    cells = _collect_steady(root, cell_prefix, skip)
+    cont = _collect_steady(root, cont_prefix, skip)
+    if not cells or not cont:
+        out(f"数据不足: cells={len(cells)} cont={len(cont)}")
+        return 1
+    cell_by = {}
+    for (tag, _seg, label), (L, errs) in cells.items():
+        cell_by.setdefault((round(float(L), 1), label), []).extend(errs)
+    out(f"{'segment':22s} {'L':>5s} {'口径':>8s} {'Δ%':>8s} {'CI低':>8s} "
+        f"{'CI高':>8s} {'n':>5s}")
+    for (tag, seg, label), (L, errs) in sorted(cont.items(),
+                                               key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        ref = cell_by.get((round(float(L), 1), label))
+        if not ref:
+            out(f"{tag + '/' + str(seg):22s} {L:5.1f} {label:>8s}   (缺同视场单格)")
+            continue
+        diff, cl, ch, n = median_ci_diff(errs, ref)
+        out(f"{tag + '/' + str(seg):22s} {L:5.1f} {label:>8s} "
+            f"{100 * diff:8.2f} {100 * cl:8.2f} {100 * ch:8.2f} {n:5d}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
     import glob
@@ -244,10 +336,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--skip", type=float, default=90.0, help="每段跳过的稳定时间 s")
     ap.add_argument("--bins", default="0,0.1,0.2,0.3,0.5,0.7,1.0",
                     help="空帧率分箱边界")
+    ap.add_argument("--delta", default="",
+                    help="分格臂前缀；给出时额外输出 Δ_switch（连续臂 − 同视场单格）")
     args = ap.parse_args(argv)
 
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.join(here, "..")
+    if args.delta:
+        return delta_report(root, args.delta, args.prefix, args.skip)
     manifest = os.path.join(root, "wave_eval", f"{args.prefix}_manifest.csv")
     if not os.path.exists(manifest):
         print(f"缺少清单: {manifest}")

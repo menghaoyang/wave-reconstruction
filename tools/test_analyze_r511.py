@@ -11,6 +11,7 @@ from analyze_round5_11_domain import (  # noqa: E402
     bin_stats,
     find_knee,
     first_settle,
+    median_ci_diff,
     segment_bounds,
     steady_stats,
 )
@@ -85,6 +86,28 @@ class BinStatsTests(unittest.TestCase):
     def test_skips_non_finite(self):
         out = bin_stats([0.1, float('nan')], [1.0, 2.0], [0.0, 0.5])
         self.assertEqual(out[0][2], 1)
+
+
+class MedianDiffTests(unittest.TestCase):
+    def test_identical_samples_zero_diff(self):
+        vals = [float(k) for k in range(21)]
+        d, lo, hi, n = median_ci_diff(vals, vals)
+        self.assertAlmostEqual(d, 0.0)
+        # 自助法 CI 在两组同分布时应覆盖 0（小样本时区间可以很宽）
+        self.assertLessEqual(lo, 0.0)
+        self.assertGreaterEqual(hi, 0.0)
+        self.assertEqual(n, 21)
+
+    def test_shift_is_recovered(self):
+        d, lo, hi, _ = median_ci_diff([1.1, 2.1, 3.1], [1.0, 2.0, 3.0])
+        self.assertAlmostEqual(d, 0.1, places=6)
+        self.assertLessEqual(lo, d + 1e-9)
+        self.assertGreaterEqual(hi, d - 1e-9)
+
+    def test_empty_returns_nan(self):
+        d, _, _, n = median_ci_diff([], [1.0])
+        self.assertTrue(d != d)
+        self.assertEqual(n, 0)
 
 
 if __name__ == "__main__":
