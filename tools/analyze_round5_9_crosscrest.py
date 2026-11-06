@@ -314,11 +314,17 @@ def print_valid(rows):
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("prefix")
+    ap.add_argument("--also", action="append", default=[],
+                    help="额外的 RUN_PREFIX，可重复（用于合并两批数据）")
     ap.add_argument("--win", nargs=2, type=float, default=[300.0, 600.0])
     ap.add_argument("--stride", type=float, default=30.0)
     args = ap.parse_args(argv)
 
-    files = sorted(glob.glob(os.path.join(EVAL, f"{args.prefix}_*_series.csv")))
+    prefixes = [args.prefix] + list(args.also)
+    files = []
+    for pre in prefixes:
+        files.extend(glob.glob(os.path.join(EVAL, f"{pre}_*_series.csv")))
+    files = sorted(set(files))
     if not files:
         print(f"no cells matched {args.prefix}")
         return 2
