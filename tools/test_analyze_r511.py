@@ -8,6 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from analyze_round5_11_domain import (  # noqa: E402
+    bin_stats,
     find_knee,
     first_settle,
     segment_bounds,
@@ -63,6 +64,27 @@ class SettleTests(unittest.TestCase):
 
     def test_never_settles_returns_none(self):
         self.assertIsNone(first_settle([0.0, 10.0], [9.0, 8.0], 5.0, hold_sec=0.0))
+
+
+class BinStatsTests(unittest.TestCase):
+    def test_medians_and_counts_per_bin(self):
+        out = bin_stats([0.1, 0.2, 0.6, 0.9], [1.0, 3.0, 5.0, 7.0], [0.0, 0.5, 1.0])
+        self.assertEqual([n for _, _, n in out], [2, 2])
+        self.assertAlmostEqual(out[0][1], 2.0)
+        self.assertAlmostEqual(out[1][1], 6.0)
+
+    def test_empty_bin_yields_nan_and_zero(self):
+        out = bin_stats([0.1], [1.0], [0.0, 0.5, 1.0])
+        self.assertEqual(out[1][2], 0)
+        self.assertTrue(out[1][1] != out[1][1])       # nan
+
+    def test_half_open_last_bin_includes_right_edge(self):
+        out = bin_stats([0.5, 1.0], [2.0, 4.0], [0.0, 0.5, 1.0])
+        self.assertEqual([n for _, _, n in out], [0, 2])
+
+    def test_skips_non_finite(self):
+        out = bin_stats([0.1, float('nan')], [1.0, 2.0], [0.0, 0.5])
+        self.assertEqual(out[0][2], 1)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,10 @@ run_cell() {
   done
 
   cd "$WS" || return 1
+  # 预过滤开关**不覆盖**，保持 wave_udp_eval.launch 默认（与 R5.9 基线一致）。
+  # 曾误以为 MAD 预过滤会吃掉约 6 成点，实为 box_diag 空帧率分母未同窗口截断
+  # 造成的假象；[LAYER] 分层计数显示 L1_raw→L5_sigzc 点数恒定（16→16 / 36→36），
+  # 即预过滤对逐帧随机撒点无实质损耗。
   ROS_MASTER_URI="$REC_URI" setsid nohup roslaunch chapter10_tutorials wave_udp_eval.launch \
     csv_prefix:="$prefix" udp_cloud_port:="$UDP_CLOUD_PORT" udp_params_port:="$UDP_PARAMS_PORT" \
     x_min:=-50.1 x_max:=50.1 y_min:=-50.1 y_max:=50.1 \
@@ -140,7 +144,6 @@ run_cell() {
     zc_probe_radii:=1.0 zc_probe_centers:="" \
     zc_probe_adaptive_enable:=false zc_probe_min_points:=1 \
     zc_smooth_window:=3 zc_smooth_window_sec:=0.0 zc_extrema_interp_enable:=false \
-    prefilter_enable:=false prefilter_mad_enable:=false \
     rviz_enable:=false foxglove_enable:=false hs_apod_enable:=false zc_h13_cal_enable:=false \
     > "/tmp/${prefix}_launch.log" 2>&1 < /dev/null &
   sleep 4
@@ -155,7 +158,9 @@ run_cell() {
     ROS_MASTER_URI="$REC_URI" rostopic echo -p "$topic" > "$OUT/${prefix}_${name}.csv" 2>/dev/null &
     pids="$pids $!"
   done
-  ROS_MASTER_URI="$GEN_URI" timeout $(( SIM_MEASURE / speed + 30 )) rostopic echo -p /wave/params_gen \
+  local gen_timeout
+  gen_timeout=$(awk "BEGIN{printf \"%d\", $SIM_MEASURE/$speed + 30}")
+  ROS_MASTER_URI="$GEN_URI" timeout "$gen_timeout" rostopic echo -p /wave/params_gen \
     > "$OUT/${prefix}_gen_components.csv" 2> "/tmp/${prefix}_gencomp.err" &
   pids="$pids $!"
 

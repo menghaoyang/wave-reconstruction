@@ -8,6 +8,7 @@
 本模块的纯函数无 ROS/无文件依赖，便于单测。
 """
 import math
+import os
 import statistics
 from typing import List, Optional, Sequence, Tuple
 
@@ -101,3 +102,255 @@ def find_knee(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
         if d > best_d:
             best_i, best_d = i, d
     return float(xs[best_i]) if best_i > 0 else None
+
+
+def bin_stats(xs: Sequence[float], ys: Sequence[float], edges: Sequence[float]
+              ) -> List[Tuple[float, float, int]]:
+    """按 ``xs`` 的区间分箱后取 ``ys`` 的中位数。
+
+    返回 ``[(box_center, median_y, n), ...]``；空箱的 ``median_y`` 为 ``nan``。
+    区间为半开 ``[edges[k], edges[k+1])``，最后一箱右端闭合。
+    """
+    if len(xs) != len(ys):
+        return []
+    if len(edges) < 2:
+        return []
+    buckets: List[List[float]] = [[] for _ in range(len(edges) - 1)]
+    last = len(edges) - 2
+    for x, y in zip(xs, ys):
+        fx, fy = float(x), float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        for k in range(len(edges) - 1):
+            lo, hi = float(edges[k]), float(edges[k + 1])
+            if lo <= fx < hi or (k == last and fx == hi):
+                buckets[k].append(fy)
+                break
+    out: List[Tuple[float, float, int]] = []
+    for k, vals in enumerate(buckets):
+        center = 0.5 * (float(edges[k]) + float(edges[k + 1]))
+        if vals:
+            out.append((center, float(statistics.median(vals)), len(vals)))
+        else:
+            out.append((center, float("nan"), 0))
+    return out
+
+
+# ── CSV 读取（rostopic echo -p 与具名表头两种风格） ──────────────────────
+def _read_csv(path: str) -> Tuple[List[str], List[List[float]]]:
+    """读 CSV，返回 ``(列名, 数值行)``；非数值列填 ``nan``。"""
+    import csv
+    with open(path, newline="") as fh:
+        rows = list(csv.reader(fh))
+    if not rows:
+        return [], []
+    header = rows[0]
+    body: List[List[float]] = []
+    for raw in rows[1:]:
+        vals: List[float] = []
+        for cell in raw:
+            try:
+                vals.append(float(cell))
+            except ValueError:
+                vals.append(float("nan"))
+        if vals:
+            body.append(vals)
+    return header, body
+
+
+def read_components(path: str) -> List[Tuple[float, float, float, float, float]]:
+    """读生成端分量表 ``(amp, wavelength, period, dir, phase0)`` × N。"""
+    if not os.path.exists(path):
+        return []
+    header, body = _read_csv(path)
+    if not body:
+        return []
+    values = [v for name, v in zip(header, body[0])
+              if name.startswith("field.data") and math.isfinite(v)]
+    if not values or len(values) % 5:
+        return []
+    return [tuple(values[i:i + 5]) for i in range(0, len(values), 5)]
+
+
+def _column(header: Sequence[str], body: Sequence[Sequence[float]],
+            name: str) -> List[float]:
+    """按列名取值；兼容 ``field.data<k>`` 形态（此时用 ``data<k>`` 名）。"""
+    lowered = [h.strip() for h in header]
+    key = name
+    if key not in lowered:
+        return []
+    idx = lowered.index(key)
+    return [float(r[idx]) if idx < len(r) else float("nan") for r in body]
+
+
+def _echo_columns(header: Sequence[str], body: Sequence[Sequence[float]]) -> List[List[float]]:
+    """把 echo 风格表转成按 ``data`` 列拆分的列表（第 0 列为时间）。"""
+    t = [float(r[0]) for r in body]
+    cols = [_column(header, body, f"field.data{k}") for k in range(16)]
+    return [t] + [c for c in cols if c]
+
+
+# ── 真值 ────────────────────────────────────────────────────────────────
+def truth_pair(components, length_m: float, grid_n: Optional[int] = None,
+               end_time: float = 1.0e4, duration: float = 600.0,
+               dt: float = 0.05) -> Tuple[Optional[float], Optional[float]]:
+    """区域 ``[-L/2, L/2]²`` 上的 ``(H1/3 面积中位, 4σ 面积平均)`` 真值。"""
+    from wave_truth import dense_area_h13, dense_area_sigma4
+    n = int(grid_n) if grid_n else max(3, int(round(length_m)) + 1)
+    half = 0.5 * float(length_m)
+    kw = dict(end_time=end_time, duration=duration, dt=dt,
+              x_min=-half, x_max=half, y_min=-half, y_max=half, grid_n=n)
+    return dense_area_h13(components, **kw), dense_area_sigma4(components, **kw)
+
+
+def _parse_lengths(text: str) -> List[float]:
+    return [float(v) for v in str(text).replace(",", " ").split() if v]
+
+
+CALIBERS = (
+    ("4sigma", "hs_4sigma_ts_m", "sigma4"),
+    ("sig", "hs_tdsig_m", "sigma4"),
+    ("zc", "zc_h13_m", "h13"),
+)
+
+
+def probe_grid_hm0(path: str, lo: float, hi: float) -> List[float]:
+    """``probe_grid.csv`` 的集合谱 Hm0（首列时间相对首帧，单位 s）。"""
+    if not path or not os.path.exists(path):
+        return []
+    header, body = _read_csv(path)
+    hm0 = _column(header, body, "field.data0")
+    if not hm0 or not body:
+        return []
+    t0 = float(body[0][0])
+    out: List[float] = []
+    for r, v in zip(body, hm0):
+        if math.isfinite(v) and lo <= (float(r[0]) - t0) < hi:
+            out.append(v)
+    return out
+
+
+def _rows_in(t: Sequence[float], a: float, b: float) -> List[int]:
+    return [i for i, v in enumerate(t) if a <= v < b]
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    import glob
+    import os
+
+    ap = argparse.ArgumentParser(description="R5.11 区域变化实验分析")
+    ap.add_argument("prefix", help="运行前缀，如 r511p0c")
+    ap.add_argument("--skip", type=float, default=90.0, help="每段跳过的稳定时间 s")
+    ap.add_argument("--bins", default="0,0.1,0.2,0.3,0.5,0.7,1.0",
+                    help="空帧率分箱边界")
+    args = ap.parse_args(argv)
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.join(here, "..")
+    manifest = os.path.join(root, "wave_eval", f"{args.prefix}_manifest.csv")
+    if not os.path.exists(manifest):
+        print(f"缺少清单: {manifest}")
+        return 2
+    edges = _parse_lengths(args.bins)
+
+    print(f"{'cell':22s} {'seg':>3s} {'L':>5s} {'口径':>8s} {'误差%':>8s} "
+          f"{'CI低':>8s} {'CI高':>8s} {'n':>5s}")
+    knee_pts: List[Tuple[float, float]] = []
+    for row in _read_manifest(manifest):
+        tag, lengths = row["tag"], _parse_lengths(row["domain"])
+        base = os.path.join(root, "wave_eval", f'{args.prefix}_{tag}')
+        comps = read_components(base + "_gen_components.csv")
+        if not comps or not lengths:
+            print(f"{tag:22s}  (缺分量或区域)")
+            continue
+        header, body = _read_csv(base + "_series.csv")
+        t = _column(header, body, "t_sec")
+        if not t:
+            continue
+        duration = float(row["duration"])
+        bounds = (segment_bounds(0.0, duration, len(lengths)) if duration > 0
+                  else [(0.0, float("inf"))])
+        for seg, (a, b) in enumerate(bounds):
+            L = lengths[min(seg, len(lengths) - 1)]
+            h13_true, sig4_true = truth_pair(comps, L)
+            lo, hi = float(a) + args.skip, float(b)
+            idx = _rows_in(t, lo, hi)
+            if not idx:
+                continue
+            for label, col, ref in CALIBERS:
+                series = _column(header, body, col)
+                ref_val = sig4_true if ref == "sigma4" else h13_true
+                if not series or not ref_val:
+                    continue
+                errs = [series[i] / ref_val - 1.0 for i in idx
+                        if math.isfinite(series[i])]
+                mean, cl, ch, n = steady_stats(errs)
+                if n:
+                    print(f"{tag:22s} {seg:3d} {L:5.1f} {label:>8s} "
+                          f"{100 * mean:8.2f} {100 * cl:8.2f} {100 * ch:8.2f} {n:5d}")
+            hm0 = probe_grid_hm0(base + "_probe_grid.csv", lo, hi)
+            if hm0 and sig4_true:
+                mean, cl, ch, n = steady_stats([v / sig4_true - 1.0 for v in hm0])
+                if n:
+                    print(f"{tag:22s} {seg:3d} {L:5.1f} {'ens':>8s} "
+                          f"{100 * mean:8.2f} {100 * cl:8.2f} {100 * ch:8.2f} {n:5d}")
+            knee_pts.extend(_box_knee_points(base + "_box_diag.csv", sig4_true, lo, hi))
+
+    if knee_pts:
+        xs = [p[0] for p in knee_pts]
+        ys = [p[1] for p in knee_pts]
+        binned = bin_stats(xs, ys, edges)
+        print("\n盒级 |相对偏差| vs 空帧率:")
+        for center, med, n in binned:
+            print(f"  er~{center:.2f}  med|dev|={med:.4f}  n={n}")
+        used = [(c, m) for c, m, n in binned if n and math.isfinite(m)]
+        if len(used) >= 3:
+            p_star = find_knee([c for c, _ in used], [m for _, m in used])
+            print(f"\n拐点建议 p_max ≈ {p_star}")
+    return 0
+
+
+def _read_manifest(path: str):
+    import csv
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            yield row
+
+
+def _box_knee_points(path: str, hs_true: Optional[float], lo: float,
+                     hi: float) -> List[Tuple[float, float]]:
+    """逐帧取盒级 ``|h13/当帧基线 - 1|`` 与空帧率配对（基线=低空帧率盒的中位）。"""
+    if not hs_true or not path or not os.path.exists(path):
+        return []
+    header, body = _read_csv(path)
+    if not body:
+        return []
+    n_box = (len(header) - 2) // 5
+    t0 = body[0][0]
+    out: List[Tuple[float, float]] = []
+    for r in body:
+        if not (lo <= (r[0] - t0) < hi):
+            continue
+        recs = []
+        for k in range(n_box):
+            base = 2 + 5 * k
+            if base + 4 >= len(r):
+                break
+            er, h13 = r[base + 3], r[base + 4]
+            if math.isfinite(er) and math.isfinite(h13) and h13 > 0:
+                recs.append((er, h13))
+        good = [h for er, h in recs if er <= 0.2]
+        if len(good) < 2:
+            continue
+        ref = float(statistics.median(good))
+        if ref <= 0:
+            continue
+        for er, h13 in recs:
+            out.append((er, abs(h13 / ref - 1.0)))
+    return out
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
