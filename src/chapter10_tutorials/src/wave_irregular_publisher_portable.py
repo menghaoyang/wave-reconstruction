@@ -12,6 +12,8 @@ import sensor_msgs.point_cloud2 as pc2
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Float32MultiArray, Float64MultiArray, MultiArrayDimension
 
+from wave_domain_schedule import points_for_length, resolve_domain_segment
+
 
 class WanderHoleField(object):
     """多游走空洞场（R3.1）：M 个中心独立随机游走，链式剔除圆内点。
@@ -129,6 +131,11 @@ def parse_components(raw_list) -> List[Tuple[float, float, float, float, float]]
         phase0 = float(item[4]) if len(item) >= 5 else 0.0
         comps.append((amp, wl, period, direction_deg, phase0))
     return comps
+
+
+def _phase_at_time_origin(phase0: float, omega: float, origin_sec: float) -> float:
+    """Shift phase so an absolute-clock wave has the requested phase at origin_sec."""
+    return math.remainder(float(phase0) + float(omega) * float(origin_sec), 2.0 * math.pi)
 
 
 def _generate_noise_points(rng, k, mode, x_min, x_max, y_min, y_max,
@@ -928,6 +935,15 @@ def main() -> None:
     dy = float(rospy.get_param("~dy", 0.25))
     random_sampling = bool(rospy.get_param("~random_sampling", False))
     n_points = int(rospy.get_param("~n_points", 20000))
+    # ── R5.11 区域调度：按仿真时间切换点云区域（空=不切，保持既有行为）──
+    _domain_sched_raw = str(rospy.get_param("~domain_schedule", "") or "").strip()
+    _domain_lengths = [float(v) for v in _domain_sched_raw.split(",") if v.strip()]
+    _domain_duration = float(rospy.get_param("~domain_duration", 0.0))
+    _domain_density = float(rospy.get_param("~domain_density", 1.0))
+    _domain_seg = -1
+    if _domain_lengths:
+        rospy.loginfo("[DOMAIN] schedule=%s duration=%.0fs density=%.2f/m2",
+                      _domain_sched_raw, _domain_duration, _domain_density)
     sample_seed = int(rospy.get_param("~sample_seed", 42))
     sampling_mode = str(rospy.get_param("~sampling_mode", "gaussian"))
     gaussian_center = rospy.get_param("~gaussian_center", [x_offset + length_x * 0.6, 0.0])
@@ -1184,6 +1200,8 @@ def main() -> None:
 
     # 初始相位配置：可固定或随机
     phase_random = bool(rospy.get_param("~phase_random", False))
+    phase_lock_to_start = bool(rospy.get_param("~phase_lock_to_start", False))
+    phase_origin_sec = 0.0
     phase_seed = int(rospy.get_param("~phase_seed", 1))
     rng = np.random.default_rng(phase_seed)
     comps_proc = []
@@ -1292,6 +1310,8 @@ def main() -> None:
         for amp, wl, period, direction_deg, phase0 in new_components:
             k = 2.0 * math.pi / max(wl, 1e-9)
             omega = 2.0 * math.pi / max(period, 1e-9)
+            if phase_lock_to_start:
+                phase0 = _phase_at_time_origin(phase0, omega, phase_origin_sec)
             theta = math.radians(direction_deg)
             new_proc.append((amp, k, omega, theta, phase0))
             new_pub.append((amp, wl, period, direction_deg, phase0))
@@ -1661,6 +1681,17 @@ def main() -> None:
         return (pts @ R.T).astype(np.float32)
 
     # ── 主循环：以 rate_hz 频率生成并发布点云 ──
+    if phase_lock_to_start:
+        phase_origin_sec = rospy.Time.now().to_sec()
+        for i, (amp, k, omega, theta, phase0) in enumerate(comps_proc):
+            phase0 = _phase_at_time_origin(phase0, omega, phase_origin_sec)
+            comps_proc[i] = (amp, k, omega, theta, phase0)
+            old = comps_pub[i]
+            comps_pub[i] = (old[0], old[1], old[2], old[3], phase0)
+        hs_h13_gen = compute_time_domain_h13(comps_pub, h13_window_sec, h13_dt)
+        if not np.isfinite(hs_h13_gen):
+            hs_h13_gen = hs_gen
+        rospy.loginfo("[PHASE_LOCK] relative phase origin fixed at generator start")
     while not rospy.is_shutdown():
         t = rospy.Time.now().to_sec()  # 直接用绝对时间，接收端用 msg.header.stamp.to_sec()
         # ── 连续海况调度：检查是否需要切换 Hs（v20）──
@@ -1685,6 +1716,20 @@ def main() -> None:
                 rospy.loginfo("[SEA_STATE] t=%.0fs phase=%s Hs=%.3f dir=%s",
                               t_elapsed, phase_str, hs_now,
                               f"{_seg_dir:.1f}" if _seg_dir is not None else "keep")
+        # ── R5.11 区域调度：按仿真时间切换点云区域 ──
+        if _domain_lengths:
+            _len_now, _seg_idx = resolve_domain_segment(
+                t - t0, _domain_lengths, _domain_duration)
+            if _seg_idx != _domain_seg:
+                _domain_seg = _seg_idx
+                length_x = _len_now
+                x_offset = -0.5 * _len_now
+                width_y = _len_now
+                n_points = points_for_length(_len_now, _domain_density)
+                rospy.loginfo(
+                    "[DOMAIN] t_sim=%.0fs seg=%d L=%.1fm n_points=%d x=[%.2f,%.2f] y=[%.2f,%.2f]",
+                    t - t0, _seg_idx, _len_now, n_points, x_offset,
+                    x_offset + length_x, -width_y / 2.0, width_y / 2.0)
         if rot_from_wave_enable:
             # 船位处波面响应：垂荡=η，姿态由波面斜率给出（浮体随浪面）
             _sh = np.array([float(lidar_origin[0])], dtype=np.float32)

@@ -15,10 +15,15 @@
   <!-- ============================================================ -->
   <arg name="hs"               default="4.0" />
   <arg name="dir_deg"          default="45.0" />
+  <arg name="pub_rate_hz"      default="10.0" />
   <arg name="gen_length_x"     default="29.0" />
   <arg name="x_offset"         default="-14.5" />
   <arg name="width_y"          default="9.0" />
   <arg name="n_points"         default="261" />
+  <!-- R5.11 区域调度：逗号分隔边长（m），空=不切换；duration 为每段仿真秒 -->
+  <arg name="domain_schedule"  default="" />
+  <arg name="domain_duration"  default="0.0" />
+  <arg name="domain_density"   default="1.0" />
   <!-- 海况调度（≥2 值才激活；与 R2.8/2.9 同式） -->
   <arg name="sea_state_schedule"   default="$(arg hs),$(arg hs)" />
   <arg name="sea_state_dir_list"   default="$(arg dir_deg),$(arg dir_deg)" />
@@ -28,6 +33,11 @@
   <arg name="ochi_tp_ratio"    default="2.0" />
   <arg name="ochi_frac2"       default="0.35" />
   <arg name="n_components"     default="10" />
+  <arg name="ochi_phase_seed"  default="42" />
+  <arg name="phase_lock_to_start" default="false" />
+  <!-- 短峰方向展宽：0=长峰；>0 时每个频率分量再拆 dir_n_sub 个子方向（高斯展宽） -->
+  <arg name="dir_spread_deg"   default="0.0" />
+  <arg name="dir_n_sub"        default="3" />
   <!-- 空白参数（默认全关=m0；m1/m2 由命令行传参开启，与 R2.9 同参） -->
   <arg name="zero_density_holes_enable"     default="false" />
   <arg name="zero_density_hole_count_range" default="[1,1]" />
@@ -56,11 +66,14 @@
   <node pkg="chapter10_tutorials" type="wave_irregular_publisher_portable.py"
         name="wave_irregular_publisher_r210" output="screen">
     <!-- 几何/采样 -->
-    <param name="rate" value="10.0" />
+    <param name="rate" value="$(arg pub_rate_hz)" />
     <param name="length_x" value="$(arg gen_length_x)" />
     <param name="x_offset" value="$(arg x_offset)" />
     <param name="width_y" value="$(arg width_y)" />
     <param name="n_points" value="$(arg n_points)" />
+    <param name="domain_schedule" value="$(arg domain_schedule)" />
+    <param name="domain_duration" value="$(arg domain_duration)" />
+    <param name="domain_density" value="$(arg domain_density)" />
     <param name="random_sampling" value="true" />
     <param name="sampling_mode" value="uniform" />
     <param name="resample_each_frame" value="true" />
@@ -82,6 +95,10 @@
     <param name="ochi_lambda2" value="$(arg ochi_lambda2)" />
     <param name="ochi_tp_ratio" value="$(arg ochi_tp_ratio)" />
     <param name="ochi_frac2" value="$(arg ochi_frac2)" />
+    <param name="ochi_phase_seed" value="$(arg ochi_phase_seed)" />
+    <param name="phase_lock_to_start" value="$(arg phase_lock_to_start)" />
+    <param name="dir_spread_deg" value="$(arg dir_spread_deg)" />
+    <param name="dir_n_sub" value="$(arg dir_n_sub)" />
     <!-- 空白机制（R2.9 同参） + 约束窗（R2.10 新增） -->
     <param name="zero_density_holes_enable" value="$(arg zero_density_holes_enable)" />
     <!-- 列表参数必须显式 yaml 类型，否则 roslaunch 会传成字符串 -->
