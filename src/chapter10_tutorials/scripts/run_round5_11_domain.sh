@@ -73,12 +73,21 @@ wait_sim() { sleep "$(awk "BEGIN{printf \"%.2f\", $1/$2}")"; }
 
 run_cell() {
   local tag=$1 hs=$2 dlist=$3 dur=$4 seed=$5 clock=$6
-  local first_len prefix speed npts xoff
+  local first_len prefix speed npts xoff measure_sec n_seg total_sim
   first_len=${dlist%%,*}
   speed=${SPEED_OVERRIDE:-$clock}
   prefix="${RUN_PREFIX}_${tag}"
   npts=$(awk "BEGIN{printf \"%d\", $first_len*$first_len*$DENSITY}")
   xoff=$(awk "BEGIN{printf \"%.2f\", -0.5*$first_len}")
+  # 连续臂（dur>0，多段）的测量时长 = 每段时长 × 段数；单格臂用 SIM_MEASURE。
+  measure_sec=$SIM_MEASURE
+  n_seg=1
+  if awk "BEGIN{exit !($dur > 0)}" 2>/dev/null; then
+    n_seg=$(awk -F, '{print NF}' <<< "$dlist")
+    measure_sec=$(awk "BEGIN{printf \"%d\", $dur*$n_seg}")
+  fi
+  # 阀门时钟必须覆盖 预热 + 测量，否则时钟会在中途停掉（仿真时间冻结）
+  total_sim=$(awk "BEGIN{printf \"%d\", $SIM_WARMUP + $measure_sec + 120}")
 
   if [[ "$DRYRUN" == "1" ]]; then
     echo "DRYRUN $prefix hs=$hs domain=$dlist dur=$dur seed=$seed speed=${speed}x npts0=$npts"
@@ -103,8 +112,8 @@ run_cell() {
 
   local t0
   t0=$(awk "BEGIN{printf \"%.3f\", systime()+6}")
-  ROS_MASTER_URI="$GEN_URI" setsid nohup python3 -u "$WS/tools/fast_clock.py" "$speed" 1200 50 "$t0" > "/tmp/${prefix}_clock_gen.log" 2>&1 < /dev/null &
-  ROS_MASTER_URI="$REC_URI" setsid nohup python3 -u "$WS/tools/fast_clock.py" "$speed" 1200 50 "$t0" > "/tmp/${prefix}_clock_rec.log" 2>&1 < /dev/null &
+  ROS_MASTER_URI="$GEN_URI" setsid nohup python3 -u "$WS/tools/fast_clock.py" "$speed" "$total_sim" 50 "$t0" > "/tmp/${prefix}_clock_gen.log" 2>&1 < /dev/null &
+  ROS_MASTER_URI="$REC_URI" setsid nohup python3 -u "$WS/tools/fast_clock.py" "$speed" "$total_sim" 50 "$t0" > "/tmp/${prefix}_clock_rec.log" 2>&1 < /dev/null &
   sleep 2
   ROS_MASTER_URI="$GEN_URI" rosparam set /use_sim_time true > /dev/null
   ROS_MASTER_URI="$REC_URI" rosparam set /use_sim_time true > /dev/null
@@ -159,12 +168,13 @@ run_cell() {
     pids="$pids $!"
   done
   local gen_timeout
-  gen_timeout=$(awk "BEGIN{printf \"%d\", $SIM_MEASURE/$speed + 30}")
+  log "measure_sec=$measure_sec (dur=$dur n_seg=$n_seg total_sim=$total_sim)"
+  gen_timeout=$(awk "BEGIN{printf \"%d\", $measure_sec/$speed + 30}")
   ROS_MASTER_URI="$GEN_URI" timeout "$gen_timeout" rostopic echo -p /wave/params_gen \
     > "$OUT/${prefix}_gen_components.csv" 2> "/tmp/${prefix}_gencomp.err" &
   pids="$pids $!"
 
-  wait_sim "$SIM_MEASURE" "$speed"
+  wait_sim "$measure_sec" "$speed"
   for p in $pids; do kill -INT "$p" 2>/dev/null; done
   sleep 1
   for p in $pids; do kill -TERM "$p" 2>/dev/null; done
