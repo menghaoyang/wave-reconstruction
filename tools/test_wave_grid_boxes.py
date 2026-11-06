@@ -71,6 +71,26 @@ class EmptyRatioTests(unittest.TestCase):
         st.append_frame(10.0, np.array([4.0]), np.array([4.0]), np.array([2.0]))
         self.assertEqual(st.empty_ratio((2, 2)), 0.0)
 
+    def test_ratio_stays_zero_after_window_prune(self):
+        # 序列按 keep_sec 截断后分母必须同步截断，否则长跑后 empty_ratio
+        # 会随时间单调爬升（R5.11 P0 实测 0.55~0.72 的假象即由此而来）。
+        st = BoxSeriesStore(keep_sec=10.0, gap_sec=1000.0)
+        for k in range(100):
+            t = float(k)
+            st.append_frame(t, np.array([0.0]), np.array([0.0]), np.array([1.0]))
+            st.prune(t)
+        self.assertAlmostEqual(st.empty_ratio((0, 0)), 0.0, places=6)
+
+    def test_ratio_counts_only_empties_inside_window(self):
+        # 隔帧命中：窗口内命中/空帧各占一半，长跑历史不得灌水。
+        st = BoxSeriesStore(keep_sec=10.0, gap_sec=1000.0)
+        for k in range(100):
+            t = float(k)
+            xs = np.array([0.0]) if k % 2 == 0 else np.array([9.0])
+            st.append_frame(t, xs, np.zeros_like(xs), np.array([1.0]))
+            st.prune(t)
+        self.assertAlmostEqual(st.empty_ratio((0, 0)), 0.5, places=2)
+
 
 class FusionSetTests(unittest.TestCase):
     def test_drops_box_above_threshold(self):

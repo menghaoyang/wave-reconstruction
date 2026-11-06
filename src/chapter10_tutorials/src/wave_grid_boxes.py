@@ -52,6 +52,7 @@ class BoxSeriesStore:
         self.step_m = float(step_m)
         self._series: Dict[BoxKey, List[Tuple[float, float]]] = {}
         self._frames: Dict[BoxKey, int] = {}
+        self._empties: Dict[BoxKey, List[float]] = {}
         self._last_t: Dict[BoxKey, float] = {}
         self.degraded = False
 
@@ -59,37 +60,46 @@ class BoxSeriesStore:
     def append_frame(self, t: float, x, y, z) -> int:
         """把一帧点云归入各盒；返回本帧得到样本的盒数。
 
-        空帧率的分母是“该盒启用以来的帧数”（``_frames``），而不是全局帧数：
-        否则区域刚变大、新盒刚出现时，它的空帧率会被历史帧灌水成高位。
+        空帧率的分子分母必须**同处一个保留窗口**：``_empties`` 只为“已启用
+        但本帧未命中”的盒记时间戳，并与 ``_series`` 用同一个 ``keep_sec``
+        裁剪。若改用“启用以来的累计帧数”做分母，长跑后样本被窗口截断而分母
+        继续增长，空帧率会单调爬升（R5.11 P0 实测 0.55~0.72 的假象）。
+        新盒也不会被历史帧灌水：它的分母只从启用那一刻开始计数。
         """
         xa = np.asarray(x, dtype=float).ravel()
         ya = np.asarray(y, dtype=float).ravel()
         za = np.asarray(z, dtype=float).ravel()
         t = float(t)
 
-        # 1) 已启用的盒：先累计帧数（本帧无论有点否都算一帧）
-        for key in list(self._frames.keys()):
-            self._frames[key] += 1
-
-        if xa.size == 0 or not (xa.size == ya.size == za.size):
-            return 0
-
         i = np.floor((xa + self.half_m) / self.step_m).astype(np.int64)
         j = np.floor((ya + self.half_m) / self.step_m).astype(np.int64)
         zs: Dict[BoxKey, List[float]] = {}
-        for k in range(xa.size):
-            if not (np.isfinite(xa[k]) and np.isfinite(ya[k]) and np.isfinite(za[k])):
-                continue
-            zs.setdefault((int(i[k]), int(j[k])), []).append(float(za[k]))
+        if xa.size and (xa.size == ya.size == za.size):
+            for k in range(xa.size):
+                if not (np.isfinite(xa[k]) and np.isfinite(ya[k])
+                        and np.isfinite(za[k])):
+                    continue
+                zs.setdefault((int(i[k]), int(j[k])), []).append(float(za[k]))
+
+        # 1) 已启用的盒：本帧无论有点否都经历了一帧
+        for key in list(self._frames.keys()):
+            self._frames[key] += 1
+            if key not in zs:
+                self._empties[key].append(t)
+
+        if not zs:
+            return 0
 
         for key, vals in zs.items():
             if key not in self._frames:
                 self._frames[key] = 1        # 首次启用：本帧就是它的第 1 帧
                 self._series[key] = []
+                self._empties[key] = []
                 self._last_t[key] = t
             elif t - self._last_t[key] > self.gap_sec:
                 # 间隙规则：静默过久后重现，跨间隙的旧数据不可与当前拼接
                 self._series[key] = []
+                self._empties[key] = []
                 self._frames[key] = 1
             self._last_t[key] = t
             self._series[key].append(
@@ -114,14 +124,21 @@ class BoxSeriesStore:
 
     # ── 空帧率与融合集合 ────────────────────────────────────────────────
     def frames_since(self, key: BoxKey) -> int:
-        """该盒启用以来经历的总帧数（空帧率的分母）。"""
+        """该盒启用以来经历的总帧数（累计值，仅用于诊断）。"""
         return int(self._frames.get(key, 0))
 
+    def frames_window(self, key: BoxKey) -> int:
+        """该盒在保留窗口内的帧数（命中 + 空帧，空帧率的分母）。"""
+        return (len(self._series.get(key, []))
+                + len(self._empties.get(key, [])))
+
     def empty_ratio(self, key: BoxKey) -> float:
-        frames = self.frames_since(key)
+        n_hit = len(self._series.get(key, []))
+        n_miss = len(self._empties.get(key, []))
+        frames = n_hit + n_miss
         if frames <= 0:
             return 1.0
-        return 1.0 - float(len(self._series.get(key, []))) / float(frames)
+        return float(n_miss) / float(frames)
 
     def fusion_set(self):
         """返回 ``(keys, degraded)``。
@@ -153,6 +170,8 @@ class BoxSeriesStore:
             else:
                 # 整盒已过期：保留键位但清空，便于与“从未启用”区分
                 self._series[key] = []
+            # 空帧时间戳必须与序列同窗口裁剪，否则比值随时间失真
+            self._empties[key] = [t for t in self._empties.get(key, []) if t > cut]
 
 
 def build_box_diag_payload(store: "BoxSeriesStore") -> List[float]:
