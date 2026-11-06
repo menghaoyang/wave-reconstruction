@@ -51,13 +51,26 @@ class BoxSeriesStore:
         self.half_m = float(half_m)
         self.step_m = float(step_m)
         self._series: Dict[BoxKey, List[Tuple[float, float]]] = {}
+        self._frames: Dict[BoxKey, int] = {}
+        self._last_t: Dict[BoxKey, float] = {}
+        self.degraded = False
 
     # ── 入盒 ────────────────────────────────────────────────────────────
     def append_frame(self, t: float, x, y, z) -> int:
-        """把一帧点云归入各盒；返回本帧得到样本的盒数。"""
+        """把一帧点云归入各盒；返回本帧得到样本的盒数。
+
+        空帧率的分母是“该盒启用以来的帧数”（``_frames``），而不是全局帧数：
+        否则区域刚变大、新盒刚出现时，它的空帧率会被历史帧灌水成高位。
+        """
         xa = np.asarray(x, dtype=float).ravel()
         ya = np.asarray(y, dtype=float).ravel()
         za = np.asarray(z, dtype=float).ravel()
+        t = float(t)
+
+        # 1) 已启用的盒：先累计帧数（本帧无论有点否都算一帧）
+        for key in list(self._frames.keys()):
+            self._frames[key] += 1
+
         if xa.size == 0 or not (xa.size == ya.size == za.size):
             return 0
 
@@ -70,8 +83,17 @@ class BoxSeriesStore:
             zs.setdefault((int(i[k]), int(j[k])), []).append(float(za[k]))
 
         for key, vals in zs.items():
-            self._series.setdefault(key, []).append(
-                (float(t), float(np.median(np.asarray(vals, dtype=float))))
+            if key not in self._frames:
+                self._frames[key] = 1        # 首次启用：本帧就是它的第 1 帧
+                self._series[key] = []
+                self._last_t[key] = t
+            elif t - self._last_t[key] > self.gap_sec:
+                # 间隙规则：静默过久后重现，跨间隙的旧数据不可与当前拼接
+                self._series[key] = []
+                self._frames[key] = 1
+            self._last_t[key] = t
+            self._series[key].append(
+                (t, float(np.median(np.asarray(vals, dtype=float))))
             )
         return len(zs)
 
@@ -89,3 +111,45 @@ class BoxSeriesStore:
         for n, key in enumerate(keys):
             out[n, 0], out[n, 1] = box_center(key)
         return out
+
+    # ── 空帧率与融合集合 ────────────────────────────────────────────────
+    def frames_since(self, key: BoxKey) -> int:
+        """该盒启用以来经历的总帧数（空帧率的分母）。"""
+        return int(self._frames.get(key, 0))
+
+    def empty_ratio(self, key: BoxKey) -> float:
+        frames = self.frames_since(key)
+        if frames <= 0:
+            return 1.0
+        return 1.0 - float(len(self._series.get(key, []))) / float(frames)
+
+    def fusion_set(self):
+        """返回 ``(keys, degraded)``。
+
+        ``keys`` 为“有样本且空帧率 ≤ p_max”的盒，按 ``(empty_ratio, key)`` 升序；
+        若一个都不剩则退化为 empty_ratio 最小的单盒，并置 ``degraded=True``。
+        """
+        usable = [(self.empty_ratio(k), k) for k in self.keys()
+                  if self._series.get(k)]
+        if not usable:
+            self.degraded = False
+            return [], False
+        usable.sort()
+        kept = [k for r, k in usable if r <= self.p_max]
+        degraded = False
+        if not kept:
+            kept = [usable[0][1]]
+            degraded = True
+        self.degraded = degraded
+        return kept, degraded
+
+    # ── 窗口裁剪 ────────────────────────────────────────────────────────
+    def prune(self, t_now: float) -> None:
+        cut = float(t_now) - self.keep_sec
+        for key in list(self._series.keys()):
+            kept = [(t, v) for (t, v) in self._series[key] if t > cut]
+            if kept:
+                self._series[key] = kept
+            else:
+                # 整盒已过期：保留键位但清空，便于与“从未启用”区分
+                self._series[key] = []

@@ -56,5 +56,61 @@ class AppendFrameTests(unittest.TestCase):
         np.testing.assert_allclose(c, [[0.0, 0.0], [4.0, -4.0]])
 
 
+class EmptyRatioTests(unittest.TestCase):
+    def test_ratio_uses_per_box_frame_count(self):
+        st = BoxSeriesStore(p_max=0.5)
+        st.append_frame(1.0, np.array([0.0]), np.array([0.0]), np.array([1.0]))
+        for k in range(9):                      # 之后 9 帧该盒为空
+            st.append_frame(2.0 + k, np.array([9.0]), np.array([9.0]), np.array([1.0]))
+        self.assertAlmostEqual(st.empty_ratio((0, 0)), 0.9, places=6)
+
+    def test_new_box_ratio_is_not_diluted_by_history(self):
+        st = BoxSeriesStore(p_max=0.5)
+        for k in range(10):
+            st.append_frame(float(k), np.array([0.0]), np.array([0.0]), np.array([1.0]))
+        st.append_frame(10.0, np.array([4.0]), np.array([4.0]), np.array([2.0]))
+        self.assertEqual(st.empty_ratio((2, 2)), 0.0)
+
+
+class FusionSetTests(unittest.TestCase):
+    def test_drops_box_above_threshold(self):
+        st = BoxSeriesStore(p_max=0.5)
+        for k in range(10):
+            xs = np.array([0.0]) if k < 2 else np.array([9.0])
+            st.append_frame(float(k), xs, np.zeros_like(xs), np.array([1.0]))
+        keys, degraded = st.fusion_set()
+        self.assertNotIn((0, 0), keys)
+        self.assertFalse(degraded)
+
+    def test_empty_fusion_set_degrades_to_best_single_box(self):
+        # p_max=0 时任何有缺帧的盒都会被剔；只剩一个带缺帧的盒时融合集为空，
+        # 必须退化为它自己并置 degraded，而不是抛异常或返回空。
+        st = BoxSeriesStore(p_max=0.0)
+        for k, xs in enumerate([0.0, 9.0, 0.0, 0.0]):
+            arr = np.array([xs])
+            st.append_frame(float(k), arr, np.zeros_like(arr), np.array([1.0]))
+        keys, degraded = st.fusion_set()
+        self.assertEqual(keys, [(0, 0)])
+        self.assertTrue(degraded)
+
+
+class GapRuleTests(unittest.TestCase):
+    def test_silence_longer_than_gap_clears_old_samples(self):
+        st = BoxSeriesStore(gap_sec=30.0)
+        st.append_frame(0.0, np.array([0.0]), np.array([0.0]), np.array([1.0]))
+        st.append_frame(45.0, np.array([0.0]), np.array([0.0]), np.array([2.0]))
+        self.assertEqual(st.series((0, 0)), [(45.0, 2.0)])
+
+
+class PruneTests(unittest.TestCase):
+    def test_drops_samples_older_than_window(self):
+        # gap_sec 放大，确保本测试只检验窗口裁剪、不被间隙规则"顺带"满足
+        st = BoxSeriesStore(keep_sec=300.0, gap_sec=1000.0)
+        st.append_frame(0.0, np.array([0.0]), np.array([0.0]), np.array([1.0]))
+        st.append_frame(400.0, np.array([0.0]), np.array([0.0]), np.array([2.0]))
+        st.prune(400.0)
+        self.assertEqual(st.series((0, 0)), [(400.0, 2.0)])
+
+
 if __name__ == "__main__":
     unittest.main()
