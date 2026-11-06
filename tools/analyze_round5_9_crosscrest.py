@@ -66,12 +66,17 @@ def read_series(path):
     if not os.path.exists(path):
         return []
     out = []
-    with open(path, newline="", encoding="utf-8", errors="ignore") as fh:
-        for row in csv.DictReader(fh):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read().replace("\x00", "")
+        reader = csv.DictReader(text.splitlines())
+        for row in reader:
             try:
                 out.append((float(row["t_sec"]), row))
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 continue
+    except (OSError, csv.Error):
+        return out
     return out
 
 

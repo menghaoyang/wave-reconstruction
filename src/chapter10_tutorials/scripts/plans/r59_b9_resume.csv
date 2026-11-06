@@ -1,0 +1,10 @@
+tag,cell,crest,hs,dir_spread_deg,dir_n_sub,rate,variant,seed
+h05L,h05,long,0.5,0.0,1,5,BASE3,51
+h05L,h05,long,0.5,0.0,1,5,BASE3,52
+h05L,h05,long,0.5,0.0,1,5,BASE3,53
+h05L,h05,long,0.5,0.0,1,5,BASE3,54
+h05S,h05,short,0.5,32.5,3,5,BASE3,50
+h05S,h05,short,0.5,32.5,3,5,BASE3,51
+h05S,h05,short,0.5,32.5,3,5,BASE3,52
+h05S,h05,short,0.5,32.5,3,5,BASE3,53
+h05S,h05,short,0.5,32.5,3,5,BASE3,54
