@@ -295,7 +295,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if n:
                     print(f"{tag:22s} {seg:3d} {L:5.1f} {'ens':>8s} "
                           f"{100 * mean:8.2f} {100 * cl:8.2f} {100 * ch:8.2f} {n:5d}")
-            knee_pts.extend(_box_knee_points(base + "_box_diag.csv", sig4_true, lo, hi))
+            knee_pts.extend(_box_knee_points(base + "_box_diag.csv", sig4_true, lo, hi,
+                                             t_offset=args.skip))
 
     if knee_pts:
         xs = [p[0] for p in knee_pts]
@@ -319,19 +320,26 @@ def _read_manifest(path: str):
 
 
 def _box_knee_points(path: str, hs_true: Optional[float], lo: float,
-                     hi: float) -> List[Tuple[float, float]]:
-    """逐帧取盒级 ``|h13/当帧基线 - 1|`` 与空帧率配对（基线=低空帧率盒的中位）。"""
+                     hi: float, t_offset: float = 90.0) -> List[Tuple[float, float]]:
+    """逐帧取盒级 ``|h13/当帧基线 - 1|`` 与空帧率配对（基线=低空帧率盒的中位）。
+
+    ``box_diag`` 的首列是 **纳秒**且从录制开始（≈预热结束）起算，因此需
+    先转秒再加 ``t_offset``（预热秒数）才能与 `series.csv` 的 ``t_sec`` 对齐。
+    """
     if not hs_true or not path or not os.path.exists(path):
         return []
     header, body = _read_csv(path)
     if not body:
         return []
-    n_box = (len(header) - 2) // 5
     t0 = body[0][0]
     out: List[Tuple[float, float]] = []
     for r in body:
-        if not (lo <= (r[0] - t0) < hi):
+        t_sim = (r[0] - t0) * 1e-9 + float(t_offset)
+        if not (lo <= t_sim < hi):
             continue
+        # 盒数按**该行**列数推算：连续臂的盒数会随区域从 1 增到 25，
+        # 用首行列数会把后段的多盒行截断。
+        n_box = max(0, (len(r) - 2) // 5)
         recs = []
         for k in range(n_box):
             base = 2 + 5 * k
