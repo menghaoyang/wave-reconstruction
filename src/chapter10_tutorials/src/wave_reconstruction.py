@@ -41,6 +41,7 @@ from wave_reconstruction_method_fft import (
 	_gradient_structure_tensor_raw,
 )
 from wave_lse_buffer import LseFrameBuffer, lse_should_run
+from wave_grid_boxes import build_box_diag_payload, build_box_summary
 from wave_reconstruction_preprocess import (
 	PrefilterDecisionState,
 	PrefilterDirtyConfig,
@@ -683,6 +684,13 @@ class LivoxWaveProcessor:
 		# /livox/lidar_stage_b_sigzc: 发布 B 段 SIG/ZC 路径实际输入（points_sigzc，z预过滤+MAD后、未去均值，保留绝对高程）
 		self.pub_params = rospy.Publisher(
 			"/wave/params", Float32MultiArray, queue_size=1
+		)
+		# R5.11：逐盒诊断（空帧率阈值标定用；仅 zc_box_grid_enable 时有数据）
+		self.pub_box_diag = rospy.Publisher(
+			"/wave/box_diag", Float32MultiArray, queue_size=1
+		)
+		self.pub_box_summary = rospy.Publisher(
+			"/wave/box_summary", Float32MultiArray, queue_size=1
 		)
 		# /wave/params: [dir_deg, height_m, period_s]，FFT 估计的方向/波高/周期
 		self.publish_model_params = bool(rospy.get_param("~publish_model_params", False))  # 是否发布谱能量参数
@@ -2777,6 +2785,18 @@ class LivoxWaveProcessor:
 			zc_box_grid_enable=self.zc_box_grid_enable,
 			zc_box_p_max=self.zc_box_p_max,
 		)
+		# R5.11：发布逐盒诊断（失败不影响主链路）
+		if self.zc_box_grid_enable and isinstance(self.zc_series, dict):
+			_store = self.zc_series.get("box_store")
+			if _store is not None:
+				try:
+					_keys, _deg = _store.fusion_set()
+					self.pub_box_diag.publish(
+						Float32MultiArray(data=build_box_diag_payload(_store)))
+					self.pub_box_summary.publish(Float32MultiArray(
+						data=build_box_summary(_store, _keys, _deg, self.zc_box_p_max)))
+				except Exception:
+					pass
 		self._publish_zc_probe_diagnostics()
 		if result is not None:
 			self.last_zc_period_s = float(result[1])

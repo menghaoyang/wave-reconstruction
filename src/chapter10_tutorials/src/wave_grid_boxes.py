@@ -153,3 +153,31 @@ class BoxSeriesStore:
             else:
                 # 整盒已过期：保留键位但清空，便于与“从未启用”区分
                 self._series[key] = []
+
+
+def build_box_diag_payload(store: "BoxSeriesStore") -> List[float]:
+    """逐盒诊断载荷：每盒 5 个数 ``[i, j, n_samples, empty_ratio, box_h13]``。
+
+    ``box_h13`` 用该盒序列的 ``max-min`` 作粗指标（仅用于阈值标定的相关性分析，
+    不是最终 H1/3 口径）；无样本时填 ``nan``。
+    """
+    out: List[float] = []
+    for key in store.keys():
+        ser = store.series(key)
+        n = len(ser)
+        if n >= 2:
+            vals = np.asarray([v for _, v in ser], dtype=float)
+            h13 = float(np.max(vals) - np.min(vals))
+        else:
+            h13 = float("nan")
+        out.extend([float(key[0]), float(key[1]), float(n),
+                    float(store.empty_ratio(key)), h13])
+    return out
+
+
+def build_box_summary(store: "BoxSeriesStore", keys: Sequence[BoxKey],
+                      degraded: bool, p_max: float) -> List[float]:
+    """逐盒汇总：``[n_active, n_fused, n_dropped, p_max, degraded_flag]``。"""
+    return [float(len(store.keys())), float(len(keys)),
+            float(max(0, len(store.keys()) - len(keys))),
+            float(p_max), 1.0 if degraded else 0.0]
