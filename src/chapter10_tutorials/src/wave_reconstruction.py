@@ -894,6 +894,9 @@ class LivoxWaveProcessor:
 			self.zc_probe_radii = [2.0]
 		# 全域探针网格（零上跨/测向/集合谱共用）
 		self.zc_probe_grid_nx = int(rospy.get_param("~zc_probe_grid_nx", 7))
+		# R5.11: 固定栅格模式（盒心固定于偶数米，按点云自动增删盒）
+		self.zc_box_grid_enable = bool(rospy.get_param("~zc_box_grid_enable", False))
+		self.zc_box_p_max = float(rospy.get_param("~zc_box_p_max", 0.5))
 		self.zc_probe_grid_ny = int(rospy.get_param("~zc_probe_grid_ny", 7))
 		# 探针分区方式：grid=1.5m 半径圆盒（R2.10 口径，默认）；kdtree=矩形盒等count切分
 		# （R3.1 引入；因时域基线 −23% 嫌疑之一已按指示停用，代码保留供 A-B）
@@ -2771,6 +2774,8 @@ class LivoxWaveProcessor:
 			pub_params_hs_tdsig=self.pub_params_hs_tdsig,
 			zc_smooth_window_sec=self.zc_smooth_window_sec,
 			zc_extrema_interp_enable=self.zc_extrema_interp_enable,
+			zc_box_grid_enable=self.zc_box_grid_enable,
+			zc_box_p_max=self.zc_box_p_max,
 		)
 		self._publish_zc_probe_diagnostics()
 		if result is not None:
@@ -3523,10 +3528,12 @@ class LivoxWaveProcessor:
 					band_adaptive=self.lse_spec_band_adaptive,
 					sigma_enable=self.lse_spec_sigma_enable)
 				self.last_lse_ms = (time.perf_counter() - _t0) * 1000.0
+				self._lse_kept = getattr(self, "_lse_kept", 0) + 1
 				rospy.loginfo_throttle(
 					self.log_throttle_sec,
-					"[wave][lse_worker] 单次 %.0f ms, 缓冲 %d 行",
-					self.last_lse_ms, len(self._lse_buf))
+					"[wave][lse_worker] 单次 %.0f ms, 缓冲 %d 行 span=%.1fs (first=%.2f last=%.2f)",
+					self.last_lse_ms, len(self._lse_buf), self._lse_buf.span_sec,
+					snap[0, 0], snap[-1, 0])
 				self._lse_publish_spec(_r6)
 			except Exception as _exc:
 				rospy.logwarn_throttle(10.0, "[wave][lse_worker] %s", _exc)

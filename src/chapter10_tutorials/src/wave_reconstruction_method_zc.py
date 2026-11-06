@@ -17,6 +17,55 @@ except Exception:
 	assign_probe_boxes = None
 from std_msgs.msg import Float32MultiArray, MultiArrayDimension
 
+try:
+    from wave_grid_boxes import BoxSeriesStore
+except Exception:  # pragma: no cover
+    BoxSeriesStore = None
+
+
+def resolve_grid_probe_sets(store, legacy_centers=None):
+    """R5.11: 从固定栅格仓库解析本帧参与融合的探针集合。
+
+    返回值与旧路径同形: ``(centers (n,2), probe_series [list[tuple]], degraded)``。
+    ``legacy_centers`` 仅为兼容调用方签名而保留；store 存在时由栅格接管。
+    """
+    keys, degraded = store.fusion_set()
+    centers = store.centers(keys)
+    series = [store.series(k) for k in keys]
+    return centers, series, degraded
+
+
+def _resolve_smooth_window(sample_dt: float, sample_window: int, width_sec: float) -> int:
+	"""Resolve an odd sample count from a fixed physical support width."""
+	if not np.isfinite(sample_dt) or sample_dt <= 0.0 or width_sec <= 0.0:
+		return max(0, int(sample_window))
+	window = max(1, int(round(float(width_sec) / float(sample_dt))) + 1)
+	if window % 2 == 0:
+		window += 1
+	return window
+
+
+def _interpolate_local_extreme(times, values, index: int, mode: str):
+	"""Fit a parabola through three time-stamped samples around a local extremum."""
+	if index <= 0 or index >= len(values) - 1 or len(times) != len(values):
+		return float(times[index]), float(values[index])
+	if mode not in ("min", "max"):
+		return float(times[index]), float(values[index])
+	x = np.asarray(times[index - 1:index + 2], dtype=float) - float(times[index])
+	y = np.asarray(values[index - 1:index + 2], dtype=float)
+	if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)) or np.any(np.diff(x) <= 0.0):
+		return float(times[index]), float(values[index])
+	a, b, c = np.polyfit(x, y, 2)
+	if not np.isfinite(a) or abs(float(a)) <= 1e-12:
+		return float(times[index]), float(values[index])
+	if (mode == "max" and a >= 0.0) or (mode == "min" and a <= 0.0):
+		return float(times[index]), float(values[index])
+	vertex = -float(b) / (2.0 * float(a))
+	if vertex < float(x[0]) or vertex > float(x[-1]):
+		return float(times[index]), float(values[index])
+	value = float(a) * vertex * vertex + float(b) * vertex + float(c)
+	return float(times[index]) + vertex, value
+
 
 def _spectral_peak_candidates(
 	freqs: np.ndarray,
@@ -630,9 +679,27 @@ def _update_running_median(history: deque, value: float, window: int) -> float:
 
 
 def _should_persist_auto_centers(n_centers: int, n_points: int) -> bool:
-	"""R4.1 修复：稀疏首帧（n_points<8）使网格退化为单中位探针，此时不持久化，
-	待点数充足的一帧再建网格并持久化（防整轮卡死单探针；r51sp 事故）。"""
-	return bool(int(n_centers) >= 2 or int(n_points) >= 8)
+	"""R4.1 修复：稀疏首帧使网格退化为单中位探针，此时不持久化，待点数充足的
+	一帧再建网格并持久化（防整轮卡死单探针；r51sp 事故）。
+
+	R5.3 修正：原判据 `n_centers>=2 or n_points>=8` 在**设计工况本身**就会失效——
+	2×2 m 视场、4 点/帧（R3.4/R3.7/R3.8 主表配置）下 nx×ny=1×1 ⇒ n_centers=1 且
+	n_points=4<8，两个条件都不满足 ⇒ auto_centers 永不持久化 ⇒ 每帧用当帧 bbox
+	重建盒心 ⇒ probe_series 随之重建/清空 ⇒ 300 s 窗口内只剩 24 个样本（实测
+	0.08 Hz），集合谱与时域方差同时失真。
+
+	正确判据应区分「用户显式配了单探针网格」与「首帧太稀疏被动退化」：
+	  * 显式 nx×ny 网格（n_centers>=1 且点云足够构成网格）：持久化；
+	  * 真正的稀疏退化（n_points<8 且因此塌成单探针）：不持久化，等好帧重建。
+	因此改为：n_points>=8 → 持久化（原逻辑）；否则只要 n_centers>=1 且**点云非空**
+	也持久化——因为 4 点/帧是设计工况，不是异常。塌缩风险由 n_points>=2 兜底
+	（0/1 点帧才算真正无信息）。
+	"""
+	if int(n_points) >= 8:
+		return True
+	# 少点帧：只要确实建出了探针（含显式 1×1 网格）就持久化，避免每帧重建。
+	# 仅当点云几乎为空（<2 点）时才不持久化，等下一帧重建。
+	return bool(int(n_centers) >= 1 and int(n_points) >= 2)
 
 
 def _build_auto_probe_centers(
@@ -669,6 +736,8 @@ def _compute_probe_metrics(
 	zc_smooth_window: int,
 	zc_tp_mean_coeff: float,
 	compute_spectrum: bool = True,
+	zc_smooth_window_sec: float = 0.0,
+	zc_extrema_interp_enable: bool = False,
 ) -> Optional[Tuple[float, float, float, int, float, float]]:
 	"""从单个探针时间序列计算 (H1/3, Tp_zc, Hm0_spec, n_waves, Tp_spec, Tm)。
 
@@ -686,7 +755,8 @@ def _compute_probe_metrics(
 	if z_work.size < 8:
 		return None
 
-	win = int(zc_smooth_window)
+	sample_dt = float(np.median(np.diff(t_arr))) if t_arr.size > 1 else 0.0
+	win = _resolve_smooth_window(sample_dt, zc_smooth_window, zc_smooth_window_sec)
 	if win >= 3:
 		if win % 2 == 0:
 			win += 1
@@ -717,17 +787,34 @@ def _compute_probe_metrics(
 	cross_times = t_arr[idx] + alpha * dt_all[idx]
 	T = np.diff(cross_times)
 
-	# 单波波高：相邻跨点间段 [idx[m]+1, idx[m+1]] 的极差，reduceat 一次算出全部段
+	# 单波波高：相邻跨点间段 [idx[m]+1, idx[m+1]] 的极差。
 	starts = idx[:-1] + 1
-	_sentinel = int(idx[-1]) + 1
-	if _sentinel < z_d.size:
-		_st_aug = np.append(starts, _sentinel)
-		seg_max = np.maximum.reduceat(z_d, _st_aug)[: starts.size]
-		seg_min = np.minimum.reduceat(z_d, _st_aug)[: starts.size]
+	if zc_extrema_interp_enable:
+		heights = []
+		for i, start in enumerate(starts):
+			end = int(idx[i + 1])
+			segment = z_d[int(start):end + 1]
+			if segment.size <= 0:
+				heights.append(0.0)
+				continue
+			local_max = int(np.argmax(segment))
+			local_min = int(np.argmin(segment))
+			max_index = int(start) + local_max
+			min_index = int(start) + local_min
+			_, max_value = _interpolate_local_extreme(t_arr, z_d, max_index, "max")
+			_, min_value = _interpolate_local_extreme(t_arr, z_d, min_index, "min")
+			heights.append(float(max_value - min_value))
+		Hi_all = np.asarray(heights, dtype=float)
 	else:
-		seg_max = np.maximum.reduceat(z_d, starts)
-		seg_min = np.minimum.reduceat(z_d, starts)
-	Hi_all = seg_max - seg_min
+		_sentinel = int(idx[-1]) + 1
+		if _sentinel < z_d.size:
+			_st_aug = np.append(starts, _sentinel)
+			seg_max = np.maximum.reduceat(z_d, _st_aug)[: starts.size]
+			seg_min = np.minimum.reduceat(z_d, _st_aug)[: starts.size]
+		else:
+			seg_max = np.maximum.reduceat(z_d, starts)
+			seg_min = np.minimum.reduceat(z_d, starts)
+		Hi_all = seg_max - seg_min
 
 	valid = np.isfinite(T) & (T >= zc_min_period) & (T <= zc_max_period) & (Hi_all > 0.0)
 	if not np.any(valid):
@@ -928,6 +1015,10 @@ def update_and_publish_zero_crossing(
 	pub_params_hs_tdsig=None,
 	pub_params_hs_zc_cal=None,
 	zc_h13_c_int: float = 0.0,
+	zc_smooth_window_sec: float = 0.0,
+	zc_extrema_interp_enable: bool = False,
+	zc_box_grid_enable: bool = False,
+	zc_box_p_max: float = 0.5,
 ) -> Optional[Tuple[float, float]]:
 	"""更新代表性水位时间序列并用零上跨法计算 Hs/Tp 后发布（基于原始点云）。
 
@@ -1037,6 +1128,22 @@ def update_and_publish_zero_crossing(
 			_r_adapt = min(_r_adapt, 0.5 * max(_span_x, _span_y))  # 上限为半域宽
 			probe_r_arr = np.unique(np.append(probe_r_arr, _r_adapt))  # 升序插入，最小优先
 
+	# R5.11：固定栅格模式——盒集合由点云自身决定，不再走自动/手写盒心。
+	_grid_mode = False
+	if zc_box_grid_enable and isinstance(zc_series, dict) and BoxSeriesStore is not None:
+		_store = zc_series.get("box_store")
+		if _store is None:
+			_store = BoxSeriesStore(p_max=zc_box_p_max, keep_sec=win)
+			zc_series["box_store"] = _store
+		_store.append_frame(t_now, x, y, z_raw)
+		_store.prune(t_now)
+		centers, _grid_series, _grid_degraded = resolve_grid_probe_sets(
+			_store, zc_probe_centers)
+		# 下游按 deque 使用（popleft 滑窗截断），此处统一转换
+		zc_series["probe_series"] = [deque(s) for s in _grid_series]
+		zc_series["grid_degraded"] = bool(_grid_degraded)
+		_grid_mode = True
+
 	# 兼容：zc_series 现在优先使用 dict 容器，内部维护多条探针序列。
 	if isinstance(zc_series, dict):
 		probe_series = zc_series.get("probe_series")
@@ -1063,7 +1170,10 @@ def update_and_publish_zero_crossing(
 	_is_sparse = z.size < _sparse_thresh
 
 	probe_updated = [False] * len(probe_series)
-	if not _is_sparse:
+	if _grid_mode:
+		# 栅格模式：本帧样本已由 store 录入，旧路径不得再追加
+		probe_updated = [True] * len(probe_series)
+	elif not _is_sparse:
 		# 正常密度：逐探针中心按半径递增采样
 		# kd-tree 盒归属：点按所属探针矩形直接分配（无重叠、全覆盖点云区域）
 		_pt_assign = None
@@ -1115,7 +1225,7 @@ def update_and_publish_zero_crossing(
 			probe_updated[0] = True
 
 	# 自动探针模式下，若当前帧全部探针失败（仅限非稀疏帧），沿用旧逻辑做一次线/全局兜底补样。
-	if (not manual_probes) and (not _is_sparse) and probe_series and (not any(probe_updated)):
+	if (not _grid_mode) and (not manual_probes) and (not _is_sparse) and probe_series and (not any(probe_updated)):
 		z_line = None
 		use_line = bool(zc_use_peak_line)
 		if use_line and z.size >= 4:
@@ -1216,6 +1326,8 @@ def update_and_publish_zero_crossing(
 			zc_smooth_window,
 			zc_tp_mean_coeff,
 			compute_spectrum=probe_spec_on,
+			zc_smooth_window_sec=zc_smooth_window_sec,
+			zc_extrema_interp_enable=zc_extrema_interp_enable,
 		)
 		if metrics is None:
 			continue
