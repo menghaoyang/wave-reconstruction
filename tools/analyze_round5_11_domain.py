@@ -265,13 +265,17 @@ def _rows_in(t: Sequence[float], a: float, b: float) -> List[int]:
 
 
 def _collect_steady(root: str, prefix: str, skip: float):
-    """收集 ``{(tag, seg, 口径): (L, errs)}``，供 Δ_switch 对比。"""
+    """收集 ``{(hs, tag, seg, 口径): (L, errs)}``，供 Δ_switch 对比。"""
     out = {}
     manifest = os.path.join(root, "wave_eval", f"{prefix}_manifest.csv")
     if not os.path.exists(manifest):
         return out
     for row in _read_manifest(manifest):
         tag, lengths = row["tag"], _parse_lengths(row["domain"])
+        try:
+            hs = float(row.get("hs", "nan"))
+        except ValueError:
+            hs = float("nan")
         base = os.path.join(root, "wave_eval", f"{prefix}_{tag}")
         comps = read_components(base + "_gen_components.csv")
         if not comps or not lengths:
@@ -297,7 +301,7 @@ def _collect_steady(root: str, prefix: str, skip: float):
                 errs = [series[i] / ref_val - 1.0 for i in idx
                         if math.isfinite(series[i])]
                 if errs:
-                    out[(tag, seg, label)] = (L, errs)
+                    out[(hs, tag, seg, label)] = (L, errs)
     return out
 
 
@@ -310,15 +314,17 @@ def delta_report(root: str, cell_prefix: str, cont_prefix: str, skip: float,
         out(f"数据不足: cells={len(cells)} cont={len(cont)}")
         return 1
     cell_by = {}
-    for (tag, _seg, label), (L, errs) in cells.items():
-        cell_by.setdefault((round(float(L), 1), label), []).extend(errs)
+    for (hs, _tag, _seg, label), (L, errs) in cells.items():
+        key = (round(float(hs), 1), round(float(L), 1), label)
+        cell_by.setdefault(key, []).extend(errs)
     out(f"{'segment':22s} {'L':>5s} {'口径':>8s} {'Δ%':>8s} {'CI低':>8s} "
         f"{'CI高':>8s} {'n':>5s}")
-    for (tag, seg, label), (L, errs) in sorted(cont.items(),
-                                               key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
-        ref = cell_by.get((round(float(L), 1), label))
+    for (hs, tag, seg, label), (L, errs) in sorted(
+            cont.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3])):
+        key = (round(float(hs), 1), round(float(L), 1), label)
+        ref = cell_by.get(key)
         if not ref:
-            out(f"{tag + '/' + str(seg):22s} {L:5.1f} {label:>8s}   (缺同视场单格)")
+            out(f"{tag + '/' + str(seg):22s} {L:5.1f} {label:>8s}   (缺同海况同视场单格)")
             continue
         diff, cl, ch, n = median_ci_diff(errs, ref)
         out(f"{tag + '/' + str(seg):22s} {L:5.1f} {label:>8s} "
