@@ -1,0 +1,4 @@
+cell,enabled,wave_seed,noise_seed,hs,dir_deg,noise_per_frame,noise_layout,offset_hs,filter_tag,converge_sec,measure_sec
+threshold_clean,1,42,9310,2.0,45,0,-,0,F0,20,10
+threshold_k12_isolated,1,42,9310,2.0,45,12,isolated,0.5,F0,20,10
+threshold_k12_clustered,1,42,9310,2.0,45,12,clustered,0.5,F0,20,10

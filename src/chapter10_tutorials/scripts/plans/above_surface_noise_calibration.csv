@@ -1,0 +1,4 @@
+cell,enabled,wave_seed,noise_seed,hs,dir_deg,noise_per_frame,noise_layout,offset_hs,filter_tag,converge_sec,measure_sec
+cal_clean_s101,1,101,9101,2.0,45,0,-,0,F0,300,60
+cal_clean_s102,1,102,9102,2.0,45,0,-,0,F0,300,60
+cal_clean_s103,1,103,9103,2.0,45,0,-,0,F0,300,60

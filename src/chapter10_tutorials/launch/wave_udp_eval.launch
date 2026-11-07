@@ -28,6 +28,7 @@
   <arg name="probe_grid_nx"  default="3" />
   <arg name="probe_grid_ny"  default="3" />
   <arg name="zc_probe_radii" default="1.5" />
+     <arg name="zc_max_period" default="20.0" />
   <!-- R3.12：显式探针盒心（空=自动=首帧点 bbox 中心，随机撒点下会随机偏离
        视场原点导致角部点出盒；"0.0,0.0" 固定盒心于视场中心，全覆盖） -->
   <!-- R4.1 教训：此处默认曾为 "0.0,0.0"，会使自动 3×3 网格全程退化为原点单探针
@@ -37,6 +38,9 @@
        注意：roslaunch 不支持 arg:="" 空值赋值（会被静默忽略回退默认），
        因此只能把默认值本身置空，不能靠传参置空。 -->
   <arg name="zc_probe_centers" default="" />
+     <arg name="zc_smooth_window" default="3" />
+     <arg name="zc_smooth_window_sec" default="0.0" />
+     <arg name="zc_extrema_interp_enable" default="false" />
 
   <arg name="foxglove_enable" default="false" />
 
@@ -56,6 +60,17 @@
   <!-- R4.2：预滤波与自适应探针透传（默认与 wave_reconstruction.launch 既有默认一致） -->
   <arg name="prefilter_enable"         default="true" />
   <arg name="prefilter_mad_enable"     default="true" />
+     <arg name="noise_truth_tracking_enable" default="false" />
+     <arg name="noise_truth_count" default="0" />
+     <arg name="noise_shadow_enable" default="false" />
+     <arg name="noise_shadow_residual_threshold_sigma" default="3.0" />
+     <arg name="noise_shadow_uncertainty_floor_m" default="0.05" />
+     <arg name="noise_shadow_support_radius_m" default="1.1" />
+     <arg name="noise_shadow_min_wave_support" default="2" />
+     <arg name="noise_shadow_cluster_radius_m" default="0.7" />
+     <arg name="noise_shadow_cluster_min_size" default="3" />
+     <arg name="noise_shadow_max_model_age_sec" default="20.0" />
+     <arg name="noise_shadow_max_rss_norm" default="0.6" />
   <arg name="zc_probe_adaptive_enable" default="true" />
   <arg name="zc_probe_min_points"      default="2" />
 
@@ -89,7 +104,11 @@
     <arg name="zc_probe_grid_nx" value="$(arg probe_grid_nx)" />
     <arg name="zc_probe_grid_ny" value="$(arg probe_grid_ny)" />
     <arg name="zc_probe_radii" value="$(arg zc_probe_radii)" />
+     <arg name="zc_max_period" value="$(arg zc_max_period)" />
     <arg name="zc_probe_centers" value="$(arg zc_probe_centers)" />
+     <arg name="zc_smooth_window" value="$(arg zc_smooth_window)" />
+     <arg name="zc_smooth_window_sec" value="$(arg zc_smooth_window_sec)" />
+     <arg name="zc_extrema_interp_enable" value="$(arg zc_extrema_interp_enable)" />
     <arg name="rot_compensate_enable" value="false" />
     <arg name="sig_enable" value="true" />
     <arg name="zc_enable" value="true" />
@@ -105,6 +124,17 @@
     <arg name="mcf_enable" value="$(arg mcf_enable)" />
     <arg name="prefilter_enable" value="$(arg prefilter_enable)" />
     <arg name="prefilter_mad_enable" value="$(arg prefilter_mad_enable)" />
+     <arg name="noise_truth_tracking_enable" value="$(arg noise_truth_tracking_enable)" />
+     <arg name="noise_truth_count" value="$(arg noise_truth_count)" />
+     <arg name="noise_shadow_enable" value="$(arg noise_shadow_enable)" />
+     <arg name="noise_shadow_residual_threshold_sigma" value="$(arg noise_shadow_residual_threshold_sigma)" />
+     <arg name="noise_shadow_uncertainty_floor_m" value="$(arg noise_shadow_uncertainty_floor_m)" />
+     <arg name="noise_shadow_support_radius_m" value="$(arg noise_shadow_support_radius_m)" />
+     <arg name="noise_shadow_min_wave_support" value="$(arg noise_shadow_min_wave_support)" />
+     <arg name="noise_shadow_cluster_radius_m" value="$(arg noise_shadow_cluster_radius_m)" />
+     <arg name="noise_shadow_cluster_min_size" value="$(arg noise_shadow_cluster_min_size)" />
+     <arg name="noise_shadow_max_model_age_sec" value="$(arg noise_shadow_max_model_age_sec)" />
+     <arg name="noise_shadow_max_rss_norm" value="$(arg noise_shadow_max_rss_norm)" />
     <arg name="zc_probe_adaptive_enable" value="$(arg zc_probe_adaptive_enable)" />
     <arg name="zc_probe_min_points" value="$(arg zc_probe_min_points)" />
     <arg name="dir_lse_buf_max" value="$(arg dir_lse_buf_max)" />

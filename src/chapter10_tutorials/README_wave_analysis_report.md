@@ -702,6 +702,12 @@ $$
 
 ## 11. IMU 在船尾驾驶室时的船艏垂荡估计
 
+> **布置已变更（现行）**：IMU 已由船尾驾驶室移到**船艏**，与 LiDAR 同处一点。
+> 程序据此改为 `~imu_mount_position=bow`（默认）：杠杆臂自动为 0，垂荡即 IMU 加速度积分结果，
+> 且不再有 105 m 杠杆对 pitch 噪声的百倍放大。本章 105 m 杠杆臂的分析保留为历史布置
+> （`~imu_mount_position:=stern`）的参考；杠杆臂项现已由 ROS `tf2` 按刚体变换链计算，
+> 见 [README_wave_reconstruction.md](README_wave_reconstruction.md) 的"垂荡（heave）补偿"一节。
+
 ### 11.1 问题陈述
 
 现场布置：

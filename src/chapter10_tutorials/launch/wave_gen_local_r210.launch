@@ -58,6 +58,11 @@
   <arg name="noise_z_max"     default="1.5" />
   <arg name="noise_sigma_z"   default="0.2" />
   <arg name="noise_seed"      default="2028" />
+  <arg name="noise_layout" default="isolated" />
+  <arg name="noise_offset_min_hs" default="0.25" />
+  <arg name="noise_offset_max_hs" default="1.0" />
+  <arg name="noise_cluster_count" default="3" />
+  <arg name="noise_cluster_spread_xy" default="0.5,0.5" />
   <!-- UDP 回环目标 -->
   <arg name="udp_ip"           default="127.0.0.1" />
   <arg name="udp_port"         default="5000" />
@@ -119,6 +124,11 @@
     <param name="noise_z_max" value="$(arg noise_z_max)" />
     <param name="noise_sigma_z" value="$(arg noise_sigma_z)" />
     <param name="noise_seed" value="$(arg noise_seed)" />
+    <param name="noise_layout" value="$(arg noise_layout)" />
+    <param name="noise_offset_min_hs" value="$(arg noise_offset_min_hs)" />
+    <param name="noise_offset_max_hs" value="$(arg noise_offset_max_hs)" />
+    <param name="noise_cluster_count" value="$(arg noise_cluster_count)" />
+    <param name="noise_cluster_spread_xy" type="yaml" value="[$(arg noise_cluster_spread_xy)]" />
     <!-- UDP 回环 -->
     <param name="udp_enable" value="true" />
     <param name="udp_target_ip" value="$(arg udp_ip)" />

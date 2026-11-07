@@ -43,7 +43,7 @@
 ### 一、必调参数（现场首先修改，快速适配环境）
 
 #### 点云与旋转
-- `~rotation_deg` (float, 默认 15.0): 绕 Y 轴顺时针旋转角度。根据 Livox 安装姿态调整。
+- `~rotation_deg` (float, 默认 15.0): 绕 Y 轴顺时针旋转角度。根据 Livox 安装姿态调整。该固定倾角由 ROS `tf2_ros.StaticTransformBroadcaster` 发布为静态变换 `livox_tilted -> livox_frame`，旋转矩阵由 `tf.transformations.rotation_matrix` 生成。
 - `~x_min`/`~x_max` (float, 默认 10.0/200.0): 原始点云 x 方向距离窗口，先过滤再做固定旋转，避开栏杆(近端)和稀疏区(远端)。
 - `~reconstruction_method` (str, 默认 `fft`): 重构算法选择，可选 `fft`/`grid`/`mls`/`spec_ls`/`poisson`/`neural`。
 - `~fft_filter` (str, 默认 `gaussian`): FFT 频域滤波类型，`ideal`（理想截止）或 `gaussian`（高斯渐变）。
@@ -113,8 +113,19 @@
 - `~imu_zero_enable` (bool, 代码默认 True，launch 默认 **True**): 启用 IMU 启动零位标定。启动后先采样若干帧作为参考姿态，再使用相对角度补偿。
 - `~imu_zero_init_samples` (int, 代码默认 30，launch 默认 100): 零位初始化采样帧数。值越大越稳，但补偿开始会更晚。
 - `~imu_zero_from_imu_only` (bool, 默认 True): 仅在 IMU 消息路径执行零位标定。若设为 False，float32 角度输入也可参与零位采样。
-- `~bow_heave_enable` (bool, 默认 True): 启用船艏垂荡补偿。激光雷达安装在船艏时，纵摇会引起垂向位移，需在姿态反补偿后叠加 z 平移修正量 `bow_distance_m * sin(pitch)`。
-- `~bow_distance_m` (float, 默认 105.0): 船艏激光雷达到纵摇旋转轴的距离（米）。船长 210m 时取 105.0（船长/2）。
+- `~pose_tf_enable` (bool, 默认 True): 使用 ROS TF 发布固定倾角/动态位姿补偿。固定倾角发布为静态变换 `tilt_frame -> lidar_frame`，IMU 动态姿态发布为动态变换 `level_frame -> tilt_frame`；置 False 时仅保留内部矩阵计算，不额外发布 TF。
+- `~pose_tf_lidar_frame` (str, 默认 `livox_frame`): 输入点云所在坐标系（固定倾角静态变换的子坐标系）。
+- `~pose_tf_tilt_frame` (str, 默认 `livox_tilted`): 固定倾角旋转后的坐标系。
+- `~pose_tf_level_frame` (str, 默认 `wave_level`): 动态姿态补偿后的水平坐标系。
+- `~bow_heave_enable` (bool, 默认 **False**): 垂荡补偿总开关（当前默认关闭）。关闭时点云 z 不做任何垂荡平移、不创建积分器、不查询杠杆臂 TF，`heave_m` 恒为 0。需要时置 True 开启。
+- `~imu_mount_position` (str, 默认 `bow`): IMU 安装位置。现场 IMU 已由船尾改到**船艏**，与 LiDAR 同处船艏，杠杆臂≈0，垂荡即 IMU 加速度积分结果；取 `stern` 为历史布置（IMU 在船尾驾驶室、LiDAR 在船艏）。
+- `~bow_distance_m` (float, 默认 `nan`=按安装位置自动): 船尾安装时 IMU→LiDAR 的沿艏向距离；`bow` 时自动为 0，`stern` 时自动为 105.0（船长 210 m 的半长）。
+- `~imu_heave_lever_from_tf` (bool, 默认 True): 杠杆臂垂向位移由 ROS tf2 查询（`wave_level -> livox_imu_lever` 的平移 z）计算；设 False 时退化为小角度解析式 `Lx·sin(pitch) - Ly·sin(roll)`。
+- `~pose_tf_lever_frame` (str, 默认 `livox_imu_lever`): 承载 IMU→LiDAR 杠杆臂的静态坐标系（`tilt_frame -> lever_frame` 纯平移）。
+- `~imu_heave_enable` (bool, 默认 False): 用 IMU 加速度频域两次积分估计垂荡（强度建议现场联调后开启）。关闭时垂荡补偿只剩杠杆臂项，IMU 在船艏时该值≈0。
+- `~imu_heave_window_sec` (float, 默认 12.0): 积分滑窗长度，建议 ≥2 倍最大波周期。
+- `~imu_heave_highpass_hz` (float, 默认 0.05): 高通截止频率，用于去除 IMU 零偏漂移与潮位长周期。
+- `~imu_lever_arm_x_m` / `~imu_lever_arm_y_m` / `~imu_lever_arm_z_m` (float, 默认 `nan`=自动): IMU→LiDAR 在船体坐标系下的位移分量（x 艏向、y 左舷、z 向上）。船艏安装时自动为 0。
 - `~image_sync_enable` (bool, 已废弃，兼容保留): **A 段不再使用此参数控制同步触发**；image_name 始终按异步订阅处理，仅用于 CSV 对齐。
 - `~image_name_topic` (str, 默认 `/wave/image_name`): 图片名异步订阅话题。
 
@@ -323,9 +334,9 @@ $WAVE,{tp_s:.3f},{hs_m:.3f},{dir_deg:03d}
 flowchart LR
    A0[/livox/lidar + IMU/] --> A1[Stage A 主入口]
    A1 --> A2[x窗口过滤]
-   A2 --> A3[固定 Y 轴旋转]
+   A2 --> A3[固定 Y 轴旋转<br/>tf2 静态变换]
    A3 --> A4[/立即发布 /livox/lidar_rotated/]
-   A4 --> A5[姿态补偿 若开启]
+   A4 --> A5[姿态补偿 若开启<br/>tf2 动态变换]
    A5 --> A6[/可选发布 /livox/lidar_compensated/]
    A6 --> A7[Stage A 发布后路径 预过滤/MAD]
    A7 --> A8{有效点 < cloud_accum_min_pts?}
@@ -374,8 +385,8 @@ flowchart LR
 2) A 段主链路：
    - 将 PointCloud2 解码为 `N x 3` 点阵（x, y, z）。
    - 先做 x 方向窗口过滤（`x_min <= x <= x_max`）。
-   - 再做固定 Y 轴旋转（`rotation_deg`）。
-   - 若开启补偿，再以 `/livox/lidar_rotated` 为基础做姿态补偿。
+   - 再做固定 Y 轴旋转（`rotation_deg`，静态 TF `livox_tilted -> livox_frame`）。
+   - 若开启补偿，再以 `/livox/lidar_rotated` 为基础做姿态补偿（动态 TF `wave_level -> livox_tilted`）。
    - 若过滤后为空，直接丢弃该帧并记录跳过计数。
 
 3) A 段即时发布：
@@ -415,6 +426,45 @@ flowchart LR
    - 启动后先累计 `imu_zero_init_samples` 帧 IMU 欧拉角均值，作为零位参考。
    - 零位未完成前，补偿角不可用（`rot_angles_ok=False`），用于避免 IMU 初值偏置导致点云整体歪斜。
    - 零位完成后，补偿角使用“当前角 - 零位角”的逐轴差值，并归一到 `[-180, 180)`。
+
+### ROS TF 位姿与垂荡补偿（tf2_ros + tf.transformations）
+
+固定倾角、动态位姿与杠杆臂不再在节点内手写三角函数，统一交给 ROS 自带模块：
+
+| 补偿 | ROS 模块 | 变换 | 数据用途 |
+|------|----------|------|----------|
+| 固定倾角 | `tf2_ros.StaticTransformBroadcaster` + `tf.transformations.rotation_matrix` | `livox_tilted -> livox_frame` | `/livox/lidar_rotated` 及后续链路 |
+| 动态位姿 | `tf2_ros.TransformBroadcaster` + `tf.transformations.euler_matrix` / `euler_from_quaternion` | `wave_level -> livox_tilted`（姿态逆变换） | `/livox/lidar_compensated` 及 B 段输入 |
+| 杠杆臂 | `tf2_ros.StaticTransformBroadcaster` + `tf2_ros.Buffer.lookup_transform` | `livox_tilted -> livox_imu_lever`（纯平移） | 垂荡补偿中的杠杆臂 z 位移 |
+
+- IMU 四元数转 roll/pitch/yaw 使用 `tf.transformations.euler_from_quaternion`。
+- 固定倾角静态变换在节点启动时发布一次；动态姿态在每帧 IMU/角度输入时发布。
+- 动态变换发布的是姿态的逆（共轭四元数），因此 `wave_level` 是摆平后的水平坐标系，下游可直接用 `tf2` 把点云变换到该坐标系。
+- 若现场坐标系已被其他节点占用（例如 `livox_frame` 已有父坐标系），可改 `~pose_tf_*_frame`，或置 `~pose_tf_enable=false` 只保留内部矩阵计算。
+
+### 垂荡（heave）补偿
+
+**ROS 没有自带垂荡补偿模块。** Noetic 中与船舶运动相关的自带包只有姿态类
+（`imu_filter_madgwick`、`imu_complementary_filter`）和坐标变换类（`tf`/`tf2`），
+均不提供"加速度两次积分求垂荡"。因此：
+
+- **杠杆臂刚体项**改为 ROS `tf2` 计算：发布 `tilt_frame -> lever_frame` 静态平移，
+  运行时查询 `level_frame -> lever_frame` 的平移 z，即为杠杆臂引起的垂向位移。
+  这替代了原先的小角度近似 `Lx·sin(pitch) - Ly·sin(roll)`（近似式保留为 TF 不可用时的回退）。
+- **加速度积分项**仍由 `wave_reconstruction_imu_heave.py` 自研实现（滚动 FFT 窗 + 主频跟踪 +
+  多正弦最小二乘 + `η = -a/ω²`），因为 ROS 无对应模块。
+- **IMU 已从船尾改到船艏**：`~imu_mount_position` 默认 `bow`，杠杆臂自动为 0，
+  LiDAR 垂荡即 IMU 积分结果；同时消除了 105 m 杠杆对 pitch 噪声的百倍放大。
+  历史布置可用 `~imu_mount_position:=stern`（杠杆臂默认 105 m）复现。
+
+| 模式 | `bow_heave_enable` | `imu_heave_enable` | 补偿量 |
+|------|--------------------|--------------------|--------|
+| **关闭（当前默认）** | false | 任意 | 0，点云 z 不平移 |
+| 仅杠杆臂（IMU 在船艏） | true | false | `tf2` 杠杆臂 z（≈0） |
+| IMU 积分（推荐现场联调后开启） | true | true | 积分垂荡 + `tf2` 杠杆臂 z |
+
+- 关闭时 `heave_m` 恒为 0，不创建积分器、不查询杠杆臂 TF，对下游（点云、CSV、HDF/UDP）无副作用。
+- 重新启用：`roslaunch ... bow_heave_enable:=true imu_heave_enable:=true`。
 
 ### z 分位预过滤与 MAD 异常点剔除（详细说明）
 
@@ -578,7 +628,7 @@ $$
 | `fft_height_m` | FFT 波高（m） |
 | `fft_period_s` | FFT 周期（s） |
 | `fill_ratio` | 栅格填充率 |
-| `heave_m` | 船艏垂荡补偿量（m） |
+| `heave_m` | 叠加到点云 z 的垂荡补偿量（m）：IMU 积分项 + tf2 杠杆臂项；IMU 在船艏时杠杆臂≈0 |
 
 > **`hs_h13_m` 写保护**：当 `n_waves == 0` 时，`hs_h13_m` 强制写为 `NaN`，防止零波数时上包络校正无依据写入异常值（根因修复详见数据质量分析节）。
 

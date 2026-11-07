@@ -1,26 +1,25 @@
 """IMU 垂荡（heave）估计模块。
 
-用途：在已知 IMU(船尾驾驶室) 的线加速度时序基础上，估计 IMU 安装点的瞬时垂向位移
-(heave)，并通过姿态(pitch/roll) + 杠杆臂修正得到船艏激光雷达处的垂荡。
+用途：在已知 IMU 的线加速度时序基础上，估计 IMU 安装点的瞬时垂向位移(heave)，
+再按杠杆臂补到激光雷达所在位置。
+
+安装方式与杠杆臂：
+  - IMU 与 LiDAR 同在船艏（当前布置）：r ≈ 0，LiDAR 垂荡即 IMU 垂荡，不需杠杆臂，
+    也避免了 105 m 杠杆对 pitch 噪声的百倍放大。
+  - IMU 在船尾、LiDAR 在船艏（历史布置）：r = (L_x, L_y, L_z) 为体坐标系下 IMU→LiDAR
+    的位移，需叠加杠杆臂引起的垂向位移。
+  杠杆臂项优先由 ROS tf2（`wave_pose_tf.PoseTfBridge.lever_arm_heave_m`）按刚体变换链
+  计算，不再使用小角度近似；此处保留的解析式仅作为无 TF 时的回退。
 
 数学原理：
   对 a_z(t) = d²η/dt² 做去重力 + 高通(去常数偏置/低频漂移) + 频域两次积分：
     η(ω) = -A_z(ω) / ω²   (ω≠0；用 H(ω)= -1/ω² 替代时域 ∫∫)
   实际实现采用滚动 FFT 滑窗 + 巴特沃斯高通(>0.05 Hz)。
 
-刚体杠杆臂修正(船尾→船艏)：
-  设车体坐标系 x 沿艏向，IMU 装于船尾，激光雷达装于船艏；
-  从 IMU 到 LiDAR 的位移向量在体坐标系下记为 r = (L_x, L_y, L_z)。
-  小角度近似下，IMU 处一点的体坐标系到地面坐标系的瞬时变换为：
-      η_lidar ≈ η_imu + L_x * sin(pitch) + L_y * (-sin(roll))
-  正 pitch(艏抬头)使艏部上升 → 与 LiDAR 几何垂荡同号。
-
 注意：
-  - IMU 装于船尾驾驶室时，仅靠 sin(pitch)*L 求"艏部位移相对船尾"的差，并未把
-    船体整体上下浮沉(global heave)算进来；本模块通过对 a_z 做积分补回该全局分量。
-  - 与原代码 `bow_distance_m * sin(pitch)` 的差别：本模块同时包含
-    (a) 全局垂荡 η_imu（来自 a_z 积分）和
-    (b) 杠杆臂 L * sin(pitch)（来自姿态）。
+  - ROS 未提供垂荡（heave）补偿包；Noetic 只有姿态类包
+    （imu_filter_madgwick / imu_complementary_filter）与 tf2，故积分部分保留自研实现，
+    刚体杠杆臂改由 tf2 承担。
   - 输入加速度需为 IMU 本体测量的 z 分量并已扣除重力（sensor_msgs/Imu 中的
     `linear_acceleration.z` 通常未扣重力，需要根据当前姿态投影后扣除 g·cos(pitch)cos(roll)）。
 """
@@ -36,8 +35,40 @@ except Exception:  # pragma: no cover
 	_HAS_SCIPY = False
 
 
+def lever_arm_heave_m(pitch_rad: float, roll_rad: float,
+                      lever_arm_m: Tuple[float, float, float]) -> float:
+	"""杠杆臂引起的垂向位移（小角度解析式，仅作无 TF 时的回退）。
+
+	正 pitch(艏抬头) 使艏部上升；r 为体坐标系（x 艏向、y 左舷、z 向上）下
+	IMU→LiDAR 的位移。
+	"""
+	lx, ly, _lz = lever_arm_m
+	return float(lx * np.sin(pitch_rad) - ly * np.sin(roll_rad))
+
+
+def resolve_lever_arm(
+	mount_position: str,
+	lever_x: float,
+	lever_y: float,
+	lever_z: float,
+	bow_distance_m: float,
+) -> Tuple[float, float, float]:
+	"""解析 IMU→LiDAR 杠杆臂；显式给值优先，NaN 表示按安装位置自动推断。
+
+	- IMU 与 LiDAR 同在船艏：默认 (0, 0, 0)
+	- IMU 在船尾：默认 (bow_distance_m, 0, 0)，x 沿艏向
+	"""
+	pos = str(mount_position or "bow").strip().lower()
+	pos = "stern" if pos in ("stern", "aft", "back", "tail") else "bow"
+	default_x = float(bow_distance_m) if pos == "stern" else 0.0
+	x = default_x if not np.isfinite(lever_x) else float(lever_x)
+	y = 0.0 if not np.isfinite(lever_y) else float(lever_y)
+	z = 0.0 if not np.isfinite(lever_z) else float(lever_z)
+	return (x, y, z)
+
+
 class ImuHeaveEstimator:
-	"""频域两次积分估计垂荡，并用姿态杠杆臂得到船艏点位移。
+	"""频域两次积分估计垂荡，并用姿态杠杆臂得到激光雷达处的位移。
 
 	参数：
 	  fs                : IMU 采样率 (Hz)，仅用于初始化默认窗口大小；运行期会用实际时间戳覆盖。
@@ -46,7 +77,7 @@ class ImuHeaveEstimator:
 	  gravity           : 当地重力加速度 (m/s²)。
 	  remove_gravity    : True 时按当前姿态 (roll, pitch) 投影后扣除 g 分量。
 	  lever_arm_m       : (L_x, L_y, L_z)，IMU 到 LiDAR 的体坐标位移；
-	                      x 轴沿艏向、y 沿左舷、z 沿艉上方向。
+	                      x 轴沿艏向、y 沿左舷、z 沿艉上方向。IMU 与 LiDAR 同处船艏时取 0。
 	"""
 
 	def __init__(
@@ -117,12 +148,15 @@ class ImuHeaveEstimator:
 		slope = float(np.polyfit(idx, y, 1)[0])
 		return y - slope * idx
 
-	def estimate(self) -> Tuple[float, float, float]:
-		"""返回 (heave_imu_m, heave_bow_m, fs_eff_hz)。
+	def estimate(self, lever_heave_m: Optional[float] = None) -> Tuple[float, float, float]:
+		"""返回 (heave_imu_m, heave_lidar_m, fs_eff_hz)。
 
-		heave_imu_m : IMU 安装点（船尾）的瞬时垂向位移（m），围绕 0 振荡
-		heave_bow_m : 经杠杆臂修正后船艏 LiDAR 处的瞬时垂向位移（m）
-		fs_eff_hz   : 实际有效采样率（用于诊断）
+		heave_imu_m   : IMU 安装点的瞬时垂向位移（m），围绕 0 振荡
+		heave_lidar_m : 叠加杠杆臂后激光雷达处的瞬时垂向位移（m）
+		fs_eff_hz     : 实际有效采样率（用于诊断）
+
+		lever_heave_m 由 ROS tf2 刚体变换链算出的杠杆臂垂向位移；缺省时回退到
+		小角度解析式 L_x·sin(pitch) - L_y·sin(roll)。
 		"""
 		n = len(self._buf_t)
 		if n < 32:
@@ -196,13 +230,15 @@ class ImuHeaveEstimator:
 			bi = float(coeffs[2 * i + 1])
 			heave_imu += (-ai / (w * w)) * np.cos(w * t_now) + (-bi / (w * w)) * np.sin(w * t_now)
 		heave_imu = float(heave_imu)
-		# 杠杆臂修正：使用最近一次姿态
-		pitch_r, roll_r = self._buf_pr[-1]
-		Lx, Ly, _Lz = self.lever_arm_m
-		heave_bow = heave_imu + Lx * float(np.sin(pitch_r)) + Ly * float(-np.sin(roll_r))
-		return heave_imu, heave_bow, fs_eff
+		# 杠杆臂修正：优先使用 ROS tf2 给出的刚体变换结果
+		if lever_heave_m is not None and np.isfinite(lever_heave_m):
+			lever = float(lever_heave_m)
+		else:
+			pitch_r, roll_r = self._buf_pr[-1]
+			lever = lever_arm_heave_m(pitch_r, roll_r, self.lever_arm_m)
+		heave_lidar = heave_imu + lever
+		return heave_imu, heave_lidar, fs_eff
 
 	def lever_arm_only(self, pitch_rad: float, roll_rad: float) -> float:
 		"""不依赖加速度的仅杠杆臂分量（向后兼容旧 `bow_distance_m * sin(pitch)`）。"""
-		Lx, Ly, _Lz = self.lever_arm_m
-		return float(Lx * np.sin(pitch_rad) + Ly * (-np.sin(roll_rad)))
+		return lever_arm_heave_m(pitch_rad, roll_rad, self.lever_arm_m)

@@ -42,6 +42,13 @@ from wave_reconstruction_method_fft import (
 )
 from wave_lse_buffer import LseFrameBuffer, lse_should_run
 from wave_grid_boxes import build_box_diag_payload, build_box_summary
+from wave_reconstruction_method_lse_spec import predict_lse_surface
+from wave_noise_shadow import (
+	NoiseShadowConfig,
+	UNKNOWN,
+	classify_noise_candidates,
+	select_shadow_points,
+)
 from wave_reconstruction_preprocess import (
 	PrefilterDecisionState,
 	PrefilterDirtyConfig,
@@ -52,7 +59,9 @@ from wave_reconstruction_preprocess import (
 	apply_sor,
 	apply_min_cluster_filter,
 	preprocess_points,
+	propagate_noise_labels,
 )
+from wave_pose_tf import PoseTfBridge, quaternion_to_rpy_deg
 from wave_reconstruction_publish import MessagePublisher
 from wave_reconstruction_method_sig import update_and_publish_significant_wave_height
 from wave_reconstruction_method_sig_local import update_and_publish_local_significant_wave_height
@@ -61,7 +70,7 @@ from wave_reconstruction_method_zc import update_and_publish_zero_crossing
 from wave_reconstruction_method_probe_grid import update_probe_grid
 from wave_reconstruction_udp_sender import WaveUdpSender
 from wave_reconstruction_record import ReconstructionDataRecorder
-from wave_reconstruction_imu_heave import ImuHeaveEstimator
+from wave_reconstruction_imu_heave import ImuHeaveEstimator, lever_arm_heave_m, resolve_lever_arm
 from sensor_msgs.msg import Imu
 
 try:
@@ -326,6 +335,54 @@ class LivoxWaveProcessor:
 
 	def __init__(self) -> None:
 		self.rotation_deg = float(rospy.get_param("~rotation_deg", 15.0))  # 固定绕 Y 轴旋转角度(度)
+		# IMU 安装位置与 IMU→LiDAR 杠杆臂（IMU 已由船尾改到船艏：默认杠杆臂为 0）
+		self.imu_mount_position = str(rospy.get_param("~imu_mount_position", "bow")).strip().lower()
+		self.bow_distance_m = float(rospy.get_param("~bow_distance_m", float("nan")))
+		if not np.isfinite(self.bow_distance_m):
+			# 船尾安装时船艏 LiDAR 距艉部驾驶室约半船长（船长 210 m）
+			self.bow_distance_m = 105.0 if self.imu_mount_position in ("stern", "aft", "back", "tail") else 0.0
+		self.imu_heave_lever_arm = resolve_lever_arm(
+			self.imu_mount_position,
+			float(rospy.get_param("~imu_lever_arm_x_m", float("nan"))),
+			float(rospy.get_param("~imu_lever_arm_y_m", float("nan"))),
+			float(rospy.get_param("~imu_lever_arm_z_m", float("nan"))),
+			self.bow_distance_m,
+		)
+		# 固定倾角/动态位姿/杠杆臂的 ROS TF 发布（tf2_ros + tf.transformations）
+		self.pose_tf_enable = bool(rospy.get_param("~pose_tf_enable", True))
+		self.pose_tf_lidar_frame = str(rospy.get_param("~pose_tf_lidar_frame", "livox_frame"))
+		self.pose_tf_tilt_frame = str(rospy.get_param("~pose_tf_tilt_frame", "livox_tilted"))
+		self.pose_tf_level_frame = str(rospy.get_param("~pose_tf_level_frame", "wave_level"))
+		self.pose_tf_lever_frame = str(rospy.get_param("~pose_tf_lever_frame", "livox_imu_lever"))
+		self.imu_heave_lever_from_tf = bool(rospy.get_param("~imu_heave_lever_from_tf", True))
+		self.pose_tf: Optional[PoseTfBridge] = None
+		if self.pose_tf_enable:
+			try:
+				self.pose_tf = PoseTfBridge(
+					self.pose_tf_lidar_frame,
+					self.pose_tf_tilt_frame,
+					self.pose_tf_level_frame,
+					self.rotation_deg,
+					enable=True,
+					lever_frame=self.pose_tf_lever_frame,
+					lever_arm_m=self.imu_heave_lever_arm,
+				)
+				rospy.loginfo(
+					"位姿补偿使用 ROS TF：%s -> %s (静态倾角 %.2f°) -> %s (动态姿态)；"
+					"杠杆臂 %s -> %s = [%.3f, %.3f, %.3f] m",
+					self.pose_tf_lidar_frame,
+					self.pose_tf_tilt_frame,
+					self.rotation_deg,
+					self.pose_tf_level_frame,
+					self.pose_tf_tilt_frame,
+					self.pose_tf_lever_frame,
+					self.imu_heave_lever_arm[0],
+					self.imu_heave_lever_arm[1],
+					self.imu_heave_lever_arm[2],
+				)
+			except Exception as exc:
+				self.pose_tf = None
+				rospy.logwarn("ROS TF 位姿补偿初始化失败，退回内置矩阵实现: %s", exc)
 		self.rot_compensate_enable = bool(rospy.get_param("~rot_compensate_enable", True))  # 是否启用姿态反补偿
 		self.rot_topic = str(rospy.get_param("~rot_topic", "/wave/rot_angles"))  # 姿态角度话题
 		self.rot_msg_type = str(rospy.get_param("~rot_msg_type", "auto")).strip().lower()  # auto/imu/float32multiarray
@@ -358,29 +415,33 @@ class LivoxWaveProcessor:
 		self.imu_zero_accum = np.zeros(3, dtype=np.float64)
 		self.imu_zero_deg = np.zeros(3, dtype=np.float32)
 		self.imu_zero_from_imu_only = bool(rospy.get_param("~imu_zero_from_imu_only", True))
-		# 船艏垂荡补偿：纵摇(pitch)在船艏产生的垂向位移约 bow_distance_m * sin(pitch)
-		# 船长 210m 时，艏部距横摇轴约 105m
-		self.bow_heave_enable = bool(rospy.get_param("~bow_heave_enable", True))
-		self.bow_distance_m = float(rospy.get_param("~bow_distance_m", 105.0))
+		# 垂荡补偿：对 A 段姿态补偿后的点云叠加 z 平移修正（默认关闭）
+		# 关闭时：不建积分器、不查杠杆臂 TF，heave_m 恒为 0，点云 z 不做任何平移
+		# 几何模式(imu_heave_enable=False)：只用杠杆臂项（IMU 与 LiDAR 同在船艏时约为 0）
+		# IMU 模式(imu_heave_enable=True)：IMU 加速度频域两次积分得到所在点垂荡，再叠加杠杆臂
+		self.bow_heave_enable = bool(rospy.get_param("~bow_heave_enable", False))
 		self.last_heave_m: float = 0.0
-		# IMU 频域积分垂荡（船尾 IMU → 船艏 LiDAR 杠杆臂修正）
-		# 仅在 imu_heave_enable=True 时启用；否则保留原有 bow_distance_m * sin(pitch) 几何修正。
 		self.imu_heave_enable = bool(rospy.get_param("~imu_heave_enable", False))
 		self.imu_heave_window_sec = float(rospy.get_param("~imu_heave_window_sec", 12.0))
 		self.imu_heave_highpass_hz = float(rospy.get_param("~imu_heave_highpass_hz", 0.05))
-		self.imu_heave_lever_arm = (
-			float(rospy.get_param("~imu_lever_arm_x_m", self.bow_distance_m)),
-			float(rospy.get_param("~imu_lever_arm_y_m", 0.0)),
-			float(rospy.get_param("~imu_lever_arm_z_m", 0.0)),
-		)
 		self.imu_heave_estimator: Optional[ImuHeaveEstimator] = None
-		if self.imu_heave_enable:
+		if self.imu_heave_enable and self.bow_heave_enable:
 			self.imu_heave_estimator = ImuHeaveEstimator(
 				window_sec=self.imu_heave_window_sec,
 				highpass_hz=self.imu_heave_highpass_hz,
 				lever_arm_m=self.imu_heave_lever_arm,
 			)
+		if not self.bow_heave_enable:
+			rospy.loginfo("垂荡补偿已关闭（bow_heave_enable=false）：点云 z 不做垂荡平移")
+		elif self.imu_heave_enable:
+			rospy.loginfo("垂荡补偿：IMU 加速度积分 + tf2 杠杆臂")
 		self.last_heave_imu_m: float = 0.0
+		if (self.bow_heave_enable and not self.imu_heave_enable
+				and not np.any(self.imu_heave_lever_arm)):
+			rospy.logwarn(
+				"IMU 与 LiDAR 同在船艏（杠杆臂为 0）且 imu_heave_enable=false：垂荡补偿量恒为 0；"
+				"若需要垂荡补偿请置 ~imu_heave_enable:=true（IMU 加速度频域两次积分）"
+			)
 		self.log_throttle_sec = float(rospy.get_param("~log_throttle_sec", 10.0))  # 热点日志节流周期
 		self.csv_sync_enable = bool(rospy.get_param("~csv_sync_enable", True))
 		self.csv_sync_slop = float(rospy.get_param("~csv_sync_slop", 0.5))
@@ -394,6 +455,8 @@ class LivoxWaveProcessor:
 		# X 轴过滤窗口（避免7m栏杆，最大量程150m）
 		self.x_min = float(rospy.get_param("~x_min", 10.0))
 		self.x_max = float(rospy.get_param("~x_max", 150.0))
+		self.noise_truth_tracking_enable = bool(rospy.get_param("~noise_truth_tracking_enable", False))
+		self.noise_truth_count = max(0, int(rospy.get_param("~noise_truth_count", 0)))
 		# y 方向裁剪（默认 NaN = 不裁剪，行为与历史版本一致）。给定有限值时与
 		# x 一并构成**矩形拟合域**：拟合域尺寸扫描需要方域（如 12×12 m），
 		# 而生成端只保证 y 以 0 为中心，故用小域时须显式裁剪 y。
@@ -692,6 +755,9 @@ class LivoxWaveProcessor:
 		self.pub_box_summary = rospy.Publisher(
 			"/wave/box_summary", Float32MultiArray, queue_size=1
 		)
+		self.pub_noise_truth_diag = rospy.Publisher(
+			"/wave/noise_truth_diag", Float32MultiArray, queue_size=10
+		) if self.noise_truth_tracking_enable else None
 		# /wave/params: [dir_deg, height_m, period_s]，FFT 估计的方向/波高/周期
 		self.publish_model_params = bool(rospy.get_param("~publish_model_params", False))  # 是否发布谱能量参数
 		if self.fit_only_mode:
@@ -1028,6 +1094,20 @@ class LivoxWaveProcessor:
 		# /wave/dir_lse: [dir_deg, rss_norm, sigma_deg, n_samples, span_sec, n_freq]
 		# R3.6：lse_spectrum（方向 + Hm0 + Tp + Tm 一体化；解析归一无经验系数）
 		self.lse_spec_enable = bool(rospy.get_param("~lse_spec_enable", True))
+		self.noise_shadow_enable = bool(rospy.get_param("~noise_shadow_enable", False))
+		if self.noise_shadow_enable and not self.lse_spec_enable:
+			rospy.logwarn("[noise_shadow] lse_spec_enable=false，禁用 shadow 分支")
+			self.noise_shadow_enable = False
+		self.noise_shadow_config = NoiseShadowConfig(
+			residual_threshold_sigma=float(rospy.get_param("~noise_shadow_residual_threshold_sigma", 3.0)),
+			uncertainty_floor_m=float(rospy.get_param("~noise_shadow_uncertainty_floor_m", 0.05)),
+			support_radius_m=float(rospy.get_param("~noise_shadow_support_radius_m", 1.1)),
+			min_wave_support=int(rospy.get_param("~noise_shadow_min_wave_support", 2)),
+			cluster_radius_m=float(rospy.get_param("~noise_shadow_cluster_radius_m", 0.7)),
+			cluster_min_size=int(rospy.get_param("~noise_shadow_cluster_min_size", 3)),
+			max_model_age_sec=float(rospy.get_param("~noise_shadow_max_model_age_sec", 20.0)),
+			max_rss_norm=float(rospy.get_param("~noise_shadow_max_rss_norm", 0.6)),
+		)
 		self.lse_spec_period = float(rospy.get_param("~lse_spec_period", 10.0))
 		self.lse_spec_win_sec = float(rospy.get_param("~lse_spec_window_sec", 120.0))
 		self.lse_spec_decim_hz = float(rospy.get_param("~lse_spec_decim_hz", 1.0))
@@ -1050,6 +1130,15 @@ class LivoxWaveProcessor:
 			keep_sec=max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0,
 			max_rows=self._dir_lse_buf_max,
 			decim_sec=(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0)
+		self._noise_shadow_buf = LseFrameBuffer(
+			keep_sec=max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0,
+			max_rows=self._dir_lse_buf_max,
+			decim_sec=(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0
+		) if self.noise_shadow_enable else None
+		self._noise_model_lock = threading.Lock()
+		self._noise_shadow_buffer_lock = threading.Lock()
+		self._noise_raw_model = None
+		self._noise_candidate_model = None
 		self._lse_stop = threading.Event()
 		self._lse_thread = None
 		self.last_lse_ms = float("nan")
@@ -1061,6 +1150,18 @@ class LivoxWaveProcessor:
 		self.pub_lse_spectrum = rospy.Publisher(
 			"/wave/lse_spectrum", Float32MultiArray, queue_size=1
 		)
+		self.pub_lse_spectrum_shadow = rospy.Publisher(
+			"/wave/lse_spectrum_shadow", Float32MultiArray, queue_size=1
+		) if self.noise_shadow_enable else None
+		self.pub_noise_shadow_diag = rospy.Publisher(
+			"/wave/noise_shadow_diag", Float32MultiArray, queue_size=10
+		) if self.noise_shadow_enable else None
+		self.pub_noise_shadow_labels = rospy.Publisher(
+			"/wave/noise_shadow_labels", Float32MultiArray, queue_size=10
+		) if self.noise_shadow_enable else None
+		self.pub_noise_shadow_scores = rospy.Publisher(
+			"/wave/noise_shadow_scores", Float32MultiArray, queue_size=10
+		) if self.noise_shadow_enable else None
 		# /wave/lse_spectrum: [dir_deg, sigma_deg, hm0_m, tp_s, tm01_s, rss_norm, n_samples, span_sec]
 		self.pub_lse_calib = rospy.Publisher(
 			"/wave/lse_spec_calib", Float32, queue_size=1
@@ -1401,32 +1502,23 @@ class LivoxWaveProcessor:
 
 	@staticmethod
 	def _quat_to_rpy_deg(x: float, y: float, z: float, w: float) -> np.ndarray:
-		# 四元数转欧拉角（ZYX），输出 roll/pitch/yaw（度）
-		sinr_cosp = 2.0 * (w * x + y * z)
-		cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
-		roll = math.atan2(sinr_cosp, cosr_cosp)
-
-		sinp = 2.0 * (w * y - z * x)
-		if abs(sinp) >= 1.0:
-			pitch = math.copysign(math.pi / 2.0, sinp)
-		else:
-			pitch = math.asin(sinp)
-
-		siny_cosp = 2.0 * (w * z + x * y)
-		cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
-		yaw = math.atan2(siny_cosp, cosy_cosp)
-
-		return np.array([
-			math.degrees(roll),
-			math.degrees(pitch),
-			math.degrees(yaw),
-		], dtype=np.float32)
+		# 四元数转欧拉角（ZYX），由 ROS tf.transformations 计算
+		return quaternion_to_rpy_deg(x, y, z, w)
 
 	@staticmethod
 	def _angle_diff_deg(value_deg: np.ndarray, ref_deg: np.ndarray) -> np.ndarray:
 		"""逐轴角度差并归一到 [-180, 180)。"""
 		diff = value_deg - ref_deg
 		return ((diff + 180.0) % 360.0) - 180.0
+
+	def _update_pose_tf(self, rot_angles_deg: np.ndarray, stamp=None) -> None:
+		"""把动态姿态发布到 ROS TF（tf2_ros），供下游按标准坐标系使用。"""
+		if self.pose_tf is None:
+			return
+		try:
+			self.pose_tf.update_attitude_deg(rot_angles_deg, stamp=stamp)
+		except Exception as exc:
+			rospy.logwarn_throttle(self.log_throttle_sec, "发布动态姿态 TF 失败: %s", exc)
 
 	def _on_rot_angles(self, msg: Float32MultiArray) -> None:
 		if msg is None or not msg.data or len(msg.data) < 3:
@@ -1456,6 +1548,7 @@ class LivoxWaveProcessor:
 		self.rot_comp_matrix = build_rotation_compensation_matrix(self.rot_angles_deg)
 		self.rot_angles_ok = True
 		self.last_rot_time = rospy.Time.now()
+		self._update_pose_tf(self.rot_angles_deg, self.last_rot_time)
 
 	def _on_rot_imu(self, msg: Imu) -> None:
 		if msg is None:
@@ -1489,6 +1582,7 @@ class LivoxWaveProcessor:
 		self.rot_comp_matrix = build_rotation_compensation_matrix(self.rot_angles_deg)
 		self.rot_angles_ok = True
 		self.last_rot_time = msg.header.stamp if (hasattr(msg, "header") and msg.header.stamp.to_sec() > 0.0) else rospy.Time.now()
+		self._update_pose_tf(self.rot_angles_deg, self.last_rot_time)
 
 		# IMU 频域积分垂荡：喂入 linear_acceleration.z + 当前姿态
 		if self.imu_heave_estimator is not None:
@@ -1514,6 +1608,71 @@ class LivoxWaveProcessor:
 			return
 		self.last_image_name = str(msg.data)
 		self.last_image_name_time = rospy.Time.now()
+
+	def _publish_noise_truth_diag(self, stamp, counts) -> None:
+		if not self.noise_truth_tracking_enable or self.pub_noise_truth_diag is None:
+			return
+		stamp_sec = float(stamp.to_sec()) if hasattr(stamp, "to_sec") else float(stamp)
+		keys = ("input", "preprocess", "mad", "ror", "temporal", "sor", "mcf")
+		values = [stamp_sec, float(self.noise_truth_count)]
+		values.extend(float(counts.get(key, 0)) for key in keys)
+		self.pub_noise_truth_diag.publish(Float32MultiArray(data=values))
+
+	def _score_noise_shadow_frame(self, stamp_sec: float, points: np.ndarray,
+							  model_snapshot) -> None:
+		if not self.noise_shadow_enable or self._noise_shadow_buf is None:
+			return
+		n = int(points.shape[0])
+		if model_snapshot is not None and float(model_snapshot.get("window_end_sec", float("inf"))) < float(stamp_sec):
+			samples_txy = np.column_stack((np.full(n, float(stamp_sec)), points[:, :2]))
+			eta_hat = predict_lse_surface(model_snapshot, samples_txy)
+			model_age = float(stamp_sec) - float(model_snapshot["window_end_sec"])
+			residual_scale = max(float(model_snapshot.get("residual_scale_m", float("nan"))),
+								 float(self.noise_shadow_config.uncertainty_floor_m))
+			sigma_residual = (points[:, 2].astype(float) - eta_hat) / residual_scale
+			labels, diag = classify_noise_candidates(
+				points, eta_hat, model_snapshot.get("residual_scale_m", float("nan")),
+				True, model_age, model_snapshot.get("rss_norm", float("nan")),
+				self.noise_shadow_config)
+		else:
+			labels = np.full((n,), UNKNOWN, dtype=np.uint8)
+			sigma_residual = np.full((n,), float("nan"), dtype=np.float64)
+			labels, diag = classify_noise_candidates(
+				points, np.full((n,), np.nan), float("nan"), False,
+				float("inf"), float("inf"), self.noise_shadow_config)
+		shadow_points, _ = select_shadow_points(points, labels)
+		with self._noise_shadow_buffer_lock:
+			self._noise_shadow_buf.append(float(stamp_sec), shadow_points)
+		if self.pub_noise_shadow_labels is not None:
+			label_msg = Float32MultiArray(data=[float(stamp_sec), float(n)] + labels.astype(float).tolist())
+			self.pub_noise_shadow_labels.publish(label_msg)
+		if self.pub_noise_shadow_scores is not None:
+			score_msg = Float32MultiArray(data=[float(stamp_sec), float(n)] + sigma_residual.astype(float).tolist())
+			self.pub_noise_shadow_scores.publish(score_msg)
+		if self.pub_noise_shadow_diag is not None:
+			self.pub_noise_shadow_diag.publish(Float32MultiArray(data=[
+				float(stamp_sec), float(bool(diag.get("model_valid", False))),
+				float(diag.get("rss_norm", float("nan"))), float(n),
+				float(diag.get("n_candidate", 0)), float(diag.get("n_unknown", n)),
+				float(diag.get("candidate_ratio", 0.0)),
+				float(diag.get("positive_residual_p50_m", float("nan"))),
+				float(diag.get("positive_residual_p95_m", float("nan"))),
+			]))
+
+	def _noise_model_from_fit(self, result, samples: np.ndarray):
+		if not result.get("valid") or result.get("model_snapshot") is None:
+			return None
+		model = dict(result["model_snapshot"])
+		predicted = predict_lse_surface(model, samples[:, :3])
+		residual = np.asarray(samples[:, 3], dtype=float) - predicted
+		residual = residual[np.isfinite(residual)]
+		if residual.size == 0:
+			return None
+		center = float(np.median(residual))
+		model["residual_scale_m"] = float(1.4826 * np.median(np.abs(residual - center)))
+		model["rss_norm"] = float(result.get("rss_norm", float("nan")))
+		model["valid"] = True
+		return model
 
 	def _callback_synced(self, cloud_msg: PointCloud2, rot_msg: Union[Float32MultiArray, Imu]) -> None:
 		self._on_rot_msg(rot_msg)
@@ -1541,6 +1700,17 @@ class LivoxWaveProcessor:
 			rospy.logwarn_throttle(self.log_throttle_sec, "收到空点云 /livox/lidar")
 			return
 		points = flat.reshape(-1, 3)
+		_noise_model_for_frame = None
+		if self.noise_shadow_enable:
+			with self._noise_model_lock:
+				_noise_model_for_frame = self._noise_candidate_model
+		noise_labels = None
+		if self.noise_truth_tracking_enable:
+			noise_labels = np.arange(points.shape[0], dtype=np.int64) < self.noise_truth_count
+		noise_truth_counts = {
+			"input": int(np.count_nonzero(noise_labels)) if noise_labels is not None else 0,
+			"preprocess": 0, "mad": 0, "ror": 0, "temporal": 0, "sor": 0, "mcf": 0,
+		}
 		# R3.12：L1 层计数（回调入口：msg 声明点数 vs skip_nans 后点数，差值=NaN 丢点）
 		try:
 			from wave_layer_counters import LayerCounters
@@ -1576,8 +1746,15 @@ class LivoxWaveProcessor:
 					self._lse_buf.append(_t_lse_spec, points)
 			except Exception:
 				pass
+		if self.noise_shadow_enable:
+			try:
+				_t_noise = float(msg.header.stamp.to_sec())
+				if _t_noise > 0.0:
+					self._score_noise_shadow_frame(_t_noise, points, _noise_model_for_frame)
+			except Exception as _exc:
+				rospy.logwarn_throttle(10.0, "[noise_shadow] frame scoring failed: %s", _exc)
 		# 2) 先做 x 过滤，再得到 rotated；若启用补偿，再在 rotated 基础上生成 compensated
-		rotated, compensated, xfiltered, reason_rot, skips = preprocess_points(
+		_preprocess_result = preprocess_points(
 			points,
 			self.rotation_deg,
 			self.x_min,
@@ -1588,7 +1765,15 @@ class LivoxWaveProcessor:
 			self.rot_comp_matrix,
 			y_min=self.y_min,
 			y_max=self.y_max,
+			return_keep_indices=self.noise_truth_tracking_enable,
+			fixed_rot_matrix=(self.pose_tf.fixed_matrix if self.pose_tf is not None else None),
 		)
+		if self.noise_truth_tracking_enable:
+			rotated, compensated, xfiltered, reason_rot, skips, _pre_keep_indices = _preprocess_result
+			noise_labels = propagate_noise_labels(noise_labels, _pre_keep_indices)
+			noise_truth_counts["preprocess"] = int(np.count_nonzero(noise_labels))
+		else:
+			rotated, compensated, xfiltered, reason_rot, skips = _preprocess_result
 		# 3) 统计 x 过滤跳过
 		skip_x, skip_prefilter, skip_mad = skips
 		self.skip_x_empty += skip_x
@@ -1604,6 +1789,7 @@ class LivoxWaveProcessor:
 		if rotated is None:
 			if reason_rot == "x_empty":
 				rospy.logwarn_throttle(self.log_throttle_sec, "x 过滤后无有效点，丢弃该帧")
+			self._publish_noise_truth_diag(msg.header.stamp, noise_truth_counts)
 			return
 		# 4) 发布原始 x 过滤后（旋转前）点云，用于诊断 x_min 边界
 		if xfiltered is not None:
@@ -1612,23 +1798,30 @@ class LivoxWaveProcessor:
 		self._publish_rotated(rotated, msg.header)
 		self.last_header = msg.header
 		self.visualizer.set_header(msg.header)
-		# 5b) 船艏垂荡补偿：纵摇引起艏部激光雷达垂向位移，需叠加 z 平移修正
-		# 几何模式：补偿量 = bow_distance_m * sin(pitch_rad)；正 pitch(艏上扬) → z 修正为正
-		# IMU 模式(imu_heave_enable=True)：用 IMU 频域两次积分得到 IMU(船尾)垂荡，再叠加杠杆臂修正
+		# 5b) 垂荡补偿：把 LiDAR 处的垂向位移叠加到 z
+		# 杠杆臂项统一由 ROS tf2 刚体变换链给出（wave_level -> livox_imu_lever 的平移 z）；
+		# TF 不可用或关闭时回退到小角度解析式 Lx·sin(pitch) - Ly·sin(roll)。
+		# IMU 模式下再叠加 IMU 加速度频域两次积分得到的垂荡。
 		if (self.bow_heave_enable and compensated is not None
 				and self.rot_angles_ok and self.rot_angles_deg is not None):
 			pitch_rad = float(np.deg2rad(float(self.rot_angles_deg[1])))
+			roll_rad = float(np.deg2rad(float(self.rot_angles_deg[0])))
+			lever_m = None
+			if self.imu_heave_lever_from_tf and self.pose_tf is not None:
+				lever_m = self.pose_tf.lever_arm_heave_m()
 			if self.imu_heave_estimator is not None:
-				heave_imu_m, heave_bow_m, _fs = self.imu_heave_estimator.estimate()
-				if np.isfinite(heave_bow_m):
-					heave_m = float(heave_bow_m)
+				heave_imu_m, heave_lidar_m, _fs = self.imu_heave_estimator.estimate(lever_m)
+				if np.isfinite(heave_lidar_m):
+					heave_m = float(heave_lidar_m)
 					self.last_heave_imu_m = float(heave_imu_m) if np.isfinite(heave_imu_m) else 0.0
 				else:
-					# IMU 缓冲不足时回退到几何模式
-					heave_m = float(self.bow_distance_m * math.sin(pitch_rad))
+					# IMU 缓冲不足时回退到仅杠杆臂
+					heave_m = float(lever_m if lever_m is not None
+					                else lever_arm_heave_m(pitch_rad, roll_rad, self.imu_heave_lever_arm))
 					self.last_heave_imu_m = 0.0
 			else:
-				heave_m = float(self.bow_distance_m * math.sin(pitch_rad))
+				heave_m = float(lever_m if lever_m is not None
+				                else lever_arm_heave_m(pitch_rad, roll_rad, self.imu_heave_lever_arm))
 			compensated = compensated.copy()
 			compensated[:, 2] += heave_m
 			self.last_heave_m = heave_m
@@ -1658,7 +1851,7 @@ class LivoxWaveProcessor:
 		_l4_enabled = {"L4_mad": bool(self.prefilter_enable and self.prefilter_mad_enable),
 			"L4_ror": bool(self.ror_enable), "L4_temp": bool(self.temporal_enable),
 			"L4_sor": bool(self.sor_enable), "L4_mcf": bool(self.mcf_enable)}
-		b_points, reason_post, skips_post = apply_prefilter_mad(
+		_prefilter_result = apply_prefilter_mad(
 			b_points,
 			self.prefilter_enable,
 			self.prefilter_low,
@@ -1671,7 +1864,14 @@ class LivoxWaveProcessor:
 			tide_m=_tide_m,
 			tide_anchor_margin_m=self.prefilter_tide_anchor_margin_m,
 			mad_abs_clip_m=self.prefilter_mad_abs_clip_m,
+			return_keep_indices=self.noise_truth_tracking_enable,
 		)
+		if self.noise_truth_tracking_enable:
+			b_points, reason_post, skips_post, _mad_keep_indices = _prefilter_result
+			noise_labels = propagate_noise_labels(noise_labels, _mad_keep_indices)
+		else:
+			b_points, reason_post, skips_post = _prefilter_result
+		noise_truth_counts["mad"] = int(np.count_nonzero(noise_labels)) if noise_labels is not None else 0
 		_, skip_prefilter, skip_mad = skips_post
 		self.skip_prefilter_empty += skip_prefilter
 		self.skip_mad_empty += skip_mad
@@ -1680,6 +1880,7 @@ class LivoxWaveProcessor:
 				rospy.logwarn_throttle(self.log_throttle_sec, "z 预过滤后无有效点，丢弃该帧")
 			elif reason_post == "mad_empty":
 				rospy.logwarn_throttle(self.log_throttle_sec, "MAD 过滤后无有效点，丢弃该帧")
+			self._publish_noise_truth_diag(msg.header.stamp, noise_truth_counts)
 			# R4.2：早退帧不 bump 任何 L4_*（帧级丢弃不计层，丢失由既有日志可见）
 			return
 		# R4.2：L4_mad = MAD 级输出点数（该帧被丢弃则不记录）
@@ -1688,43 +1889,97 @@ class LivoxWaveProcessor:
 		# 保护带外（潮位以上 OR 以下超出范围）的点参与后续噪点过滤
 		_any_noise_filter = (self.ror_enable or self.temporal_enable
 		                     or self.sor_enable or self.mcf_enable)
+		_noise_labels_safe = None
+		_noise_labels_filter = None
+		if noise_labels is not None:
+			_noise_remaining = int(np.count_nonzero(noise_labels))
+			for _layer in ("ror", "temporal", "sor", "mcf"):
+				noise_truth_counts[_layer] = _noise_remaining
 		if _any_noise_filter and b_points is not None and b_points.size > 0:
 			if np.isfinite(_tide_m) and self.ror_temporal_tide_protect_m > 0:
 				_protect = self.ror_temporal_tide_protect_m
 				mask_protect = np.abs(b_points[:, 2] - _tide_m) <= _protect
 				pts_safe = b_points[mask_protect]   # 保护带内，不过滤
 				pts_filter = b_points[~mask_protect] # 保护带外，参与过滤
+				if noise_labels is not None:
+					_noise_labels_safe = noise_labels[mask_protect]
+					_noise_labels_filter = noise_labels[~mask_protect]
 			else:
 				pts_safe = np.empty((0, b_points.shape[1]), dtype=b_points.dtype)
 				pts_filter = b_points
+				if noise_labels is not None:
+					_noise_labels_safe = np.zeros((0,), dtype=bool)
+					_noise_labels_filter = noise_labels
+			if noise_labels is not None:
+				noise_truth_counts["ror"] = int(np.count_nonzero(_noise_labels_safe)) + int(np.count_nonzero(_noise_labels_filter))
 			if pts_filter.size > 0:
 				# 方法三：半径离群点剔除（ROR）——孤立噪点邻居稀少
 				if self.ror_enable:
-					pts_filter = apply_ror(pts_filter, self.ror_radius_m, self.ror_min_neighbors)
+					if noise_labels is not None:
+						pts_filter, _keep_indices = apply_ror(
+							pts_filter, self.ror_radius_m, self.ror_min_neighbors,
+							return_keep_indices=True)
+						_noise_labels_filter = propagate_noise_labels(_noise_labels_filter, _keep_indices)
+					else:
+						pts_filter = apply_ror(pts_filter, self.ror_radius_m, self.ror_min_neighbors)
 					_l4["L4_ror"] = int(pts_filter.shape[0])
+				if noise_labels is not None:
+					noise_truth_counts["ror"] = int(np.count_nonzero(_noise_labels_safe)) + int(np.count_nonzero(_noise_labels_filter))
 				# 方法四：帧间时序一致性过滤——只出现在少数帧中的点视为瞬时噪点
 				if self.temporal_enable:
-					pts_filter = self._temporal_filter.update_and_filter(pts_filter)
+					if noise_labels is not None:
+						pts_filter, _keep_indices = self._temporal_filter.update_and_filter(
+							pts_filter, return_keep_indices=True)
+						_noise_labels_filter = propagate_noise_labels(_noise_labels_filter, _keep_indices)
+					else:
+						pts_filter = self._temporal_filter.update_and_filter(pts_filter)
 					_l4["L4_temp"] = int(pts_filter.shape[0])
+				if noise_labels is not None:
+					noise_truth_counts["temporal"] = int(np.count_nonzero(_noise_labels_safe)) + int(np.count_nonzero(_noise_labels_filter))
 				# 方法五：统计离群点剔除（SOR）——k-NN 均值距离异常大的点视为孤立噪点
 				# 比 ROR 更适配 LiDAR 远近密度不均（远处点稀疏但仍属正常波浪点）
 				if self.sor_enable and pts_filter.size > 0:
-					pts_filter = apply_sor(pts_filter, self.sor_k_neighbors, self.sor_std_ratio)
+					if noise_labels is not None:
+						pts_filter, _keep_indices = apply_sor(
+							pts_filter, self.sor_k_neighbors, self.sor_std_ratio,
+							return_keep_indices=True)
+						_noise_labels_filter = propagate_noise_labels(_noise_labels_filter, _keep_indices)
+					else:
+						pts_filter = apply_sor(pts_filter, self.sor_k_neighbors, self.sor_std_ratio)
 					_l4["L4_sor"] = int(pts_filter.shape[0])
+				if noise_labels is not None:
+					noise_truth_counts["sor"] = int(np.count_nonzero(_noise_labels_safe)) + int(np.count_nonzero(_noise_labels_filter))
 				# 方法六：最小聚类尺寸过滤（MCF）——真实波浪形成大连通簇，噪点是孤立单点或极小簇
 				# 直接利用"真实波浪点云是一簇一簇"的物理特征
 				if self.mcf_enable and pts_filter.size > 0:
-					pts_filter = apply_min_cluster_filter(
-						pts_filter, self.mcf_cluster_radius_m, self.mcf_min_cluster_size
-					)
+					if noise_labels is not None:
+						pts_filter, _keep_indices = apply_min_cluster_filter(
+							pts_filter, self.mcf_cluster_radius_m, self.mcf_min_cluster_size,
+							return_keep_indices=True)
+						_noise_labels_filter = propagate_noise_labels(_noise_labels_filter, _keep_indices)
+					else:
+						pts_filter = apply_min_cluster_filter(
+							pts_filter, self.mcf_cluster_radius_m, self.mcf_min_cluster_size)
 					_l4["L4_mcf"] = int(pts_filter.shape[0])
+				if noise_labels is not None:
+					noise_truth_counts["mcf"] = int(np.count_nonzero(_noise_labels_safe)) + int(np.count_nonzero(_noise_labels_filter))
 			if pts_safe.size > 0 and pts_filter.size > 0:
 				b_points = np.vstack([pts_safe, pts_filter])
+				if noise_labels is not None:
+					noise_labels = np.concatenate((_noise_labels_safe, _noise_labels_filter))
 			elif pts_safe.size > 0:
 				b_points = pts_safe
+				if noise_labels is not None:
+					noise_labels = _noise_labels_safe
 			elif pts_filter.size > 0:
 				b_points = pts_filter
+				if noise_labels is not None:
+					noise_labels = _noise_labels_filter
 			# else: 极罕见的全删退化，保持 b_points 原值
+		if noise_labels is not None and not _any_noise_filter:
+			_noise_remaining = int(np.count_nonzero(noise_labels))
+			for _layer in ("ror", "temporal", "sor", "mcf"):
+				noise_truth_counts[_layer] = _noise_remaining
 		# R4.2：过滤链末尾统一上报 L4_*（三分：关闭级记入口数，启用级记输出数，启用但空集未执行记 0）
 		try:
 			from wave_layer_counters import LayerCounters
@@ -1734,6 +1989,7 @@ class LivoxWaveProcessor:
 					else (_n_chain_in if not _l4_enabled[_k4] else 0))
 		except Exception:
 			pass
+		self._publish_noise_truth_diag(msg.header.stamp, noise_truth_counts)
 
 		# R3.4：多帧积累已删除（用户指令）——潮位/梯度/空间SIG 均为时间窗累积估计器，
 		# 逐帧点数增多无增益，且会把时间类口径（ZC/4σ_ts/tdsig）采样率砍到 1/N；
@@ -3475,10 +3731,11 @@ class LivoxWaveProcessor:
 			return False
 		return abs((ref_stamp - data_stamp).to_sec()) <= max(0.0, float(slop))
 
-	def _lse_publish_spec(self, _r6) -> None:
+	def _lse_publish_spec(self, _r6, publisher=None, update_calib=True, log_label="lse_spec") -> None:
 		"""R5.9：发布 /wave/lse_spectrum 与标定诊断（由工作线程调用）。"""
 		if not _r6.get("valid"):
 			return
+		publisher = publisher or self.pub_lse_spectrum
 		_m6 = Float32MultiArray()
 		_m6.layout.dim = [
 			MultiArrayDimension(
@@ -3492,7 +3749,9 @@ class LivoxWaveProcessor:
 			float(_r6["n_samples"]), float(_r6["span_sec"]),
 			float(_r6["tp_wind_a"]), float(_r6["tp_swell_a"]),
 		]
-		self.pub_lse_spectrum.publish(_m6)
+		publisher.publish(_m6)
+		if not update_calib:
+			return
 		_h4 = float(self._hs_4sigma_ref)
 		if _h4 == _h4 and _h4 > 0.0 and _r6["hm0_m"] == _r6["hm0_m"]:
 			_k = float(_r6["hm0_m"] / _h4)
@@ -3507,7 +3766,8 @@ class LivoxWaveProcessor:
 					_k, self._lse_k_med, len(self._lse_k_buf))
 		rospy.loginfo_throttle(
 			self.log_throttle_sec,
-			"[wave][lse_spec] θ=%.2f° Hm0=%.2f Tp=%.2f Tm01=%.2f (Tp_sw=%.2f Tp_wd=%.2f) rss=%.3f n=%d",
+			"[wave][%s] θ=%.2f° Hm0=%.2f Tp=%.2f Tm01=%.2f (Tp_sw=%.2f Tp_wd=%.2f) rss=%.3f n=%d",
+			log_label,
 			_r6["dir_deg"], _r6["hm0_m"], _r6["tp_s"], _r6["tm01_s"],
 			_r6.get("tp_swell_s", float("nan")), _r6.get("tp_wind_s", float("nan")),
 			_r6["rss_norm"], _r6["n_samples"])
@@ -3521,6 +3781,22 @@ class LivoxWaveProcessor:
 		from wave_reconstruction_method_lse_spec import estimate_lse_spectrum
 		period = max(0.5, float(self.lse_spec_period))
 		last_t = None
+		estimate_kwargs = dict(
+			window_sec=self.lse_spec_win_sec,
+			decim_hz=self.lse_spec_decim_hz,
+			fmin=self.lse_spec_fmin,
+			fmax=self.lse_spec_fmax,
+			taper=self.lse_spec_taper,
+			scan_step_deg=self.lse_spec_scan_step_deg,
+			golden_tol_deg=self.lse_spec_golden_tol_deg,
+			rss_invalid=self.lse_spec_rss_invalid,
+			dir_decim_hz=self.lse_spec_dir_decim_hz,
+			dir_window_sec=self.lse_spec_dir_win_sec,
+			tp_ratio=self.lse_spec_tp_ratio,
+			band_halfwidth=self.lse_spec_band_halfwidth,
+			band_adaptive=self.lse_spec_band_adaptive,
+			sigma_enable=self.lse_spec_sigma_enable,
+		)
 		while not self._lse_stop.is_set():
 			try:
 				t_latest = self._lse_buf.latest_t
@@ -3533,20 +3809,7 @@ class LivoxWaveProcessor:
 					self._lse_stop.wait(0.05)
 					continue
 				_t0 = time.perf_counter()
-				_r6 = estimate_lse_spectrum(
-					snap, window_sec=self.lse_spec_win_sec,
-					decim_hz=self.lse_spec_decim_hz,
-					fmin=self.lse_spec_fmin, fmax=self.lse_spec_fmax,
-					taper=self.lse_spec_taper,
-					scan_step_deg=self.lse_spec_scan_step_deg,
-					golden_tol_deg=self.lse_spec_golden_tol_deg,
-					rss_invalid=self.lse_spec_rss_invalid,
-					dir_decim_hz=self.lse_spec_dir_decim_hz,
-					dir_window_sec=self.lse_spec_dir_win_sec,
-					tp_ratio=self.lse_spec_tp_ratio,
-					band_halfwidth=self.lse_spec_band_halfwidth,
-					band_adaptive=self.lse_spec_band_adaptive,
-					sigma_enable=self.lse_spec_sigma_enable)
+				_r6 = estimate_lse_spectrum(snap, **estimate_kwargs)
 				self.last_lse_ms = (time.perf_counter() - _t0) * 1000.0
 				self._lse_kept = getattr(self, "_lse_kept", 0) + 1
 				rospy.loginfo_throttle(
@@ -3554,7 +3817,23 @@ class LivoxWaveProcessor:
 					"[wave][lse_worker] 单次 %.0f ms, 缓冲 %d 行 span=%.1fs (first=%.2f last=%.2f)",
 					self.last_lse_ms, len(self._lse_buf), self._lse_buf.span_sec,
 					snap[0, 0], snap[-1, 0])
+				if self.noise_shadow_enable:
+					raw_model = self._noise_model_from_fit(_r6, snap)
+					with self._noise_model_lock:
+						self._noise_raw_model = raw_model
 				self._lse_publish_spec(_r6)
+				if self.noise_shadow_enable and self._noise_shadow_buf is not None:
+					with self._noise_shadow_buffer_lock:
+						shadow_snap = self._noise_shadow_buf.snapshot()
+					if shadow_snap.shape[0] >= 64:
+						shadow_r6 = estimate_lse_spectrum(shadow_snap, **estimate_kwargs)
+						candidate_model = self._noise_model_from_fit(shadow_r6, shadow_snap)
+						if candidate_model is not None:
+							with self._noise_model_lock:
+								self._noise_candidate_model = candidate_model
+							self._lse_publish_spec(
+								shadow_r6, publisher=self.pub_lse_spectrum_shadow,
+								update_calib=False, log_label="lse_spec_shadow")
 			except Exception as _exc:
 				rospy.logwarn_throttle(10.0, "[wave][lse_worker] %s", _exc)
 				self._lse_stop.wait(0.5)

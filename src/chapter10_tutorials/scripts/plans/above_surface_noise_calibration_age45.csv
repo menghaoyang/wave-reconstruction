@@ -1,0 +1,4 @@
+cell,enabled,wave_seed,noise_seed,hs,dir_deg,noise_per_frame,noise_layout,offset_hs,filter_tag,converge_sec,measure_sec
+cal_age45_s106,1,106,9106,2.0,45,0,-,0,F0,300,60
+cal_age45_s107,1,107,9107,2.0,45,0,-,0,F0,300,60
+holdout_age45_s108,1,108,9108,2.0,45,0,-,0,F0,300,60

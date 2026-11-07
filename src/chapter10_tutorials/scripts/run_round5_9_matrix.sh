@@ -53,6 +53,20 @@ source /opt/ros/noetic/setup.bash
 source "$WS/devel/setup.bash"
 mkdir -p "$OUT"
 
+# R5.9 事故防护：两批并发会互相 stop_all 杀掉对方的节点（2026-11-05 实际发生过，
+# 两批帧数只有正常值的一半）。用 pid 锁硬阻断。
+LOCK="$OUT/.r59_runner.lock"
+if [[ -e "$LOCK" ]]; then
+  lpid=$(cat "$LOCK" 2>/dev/null)
+  if [[ -n "$lpid" ]] && kill -0 "$lpid" 2>/dev/null; then
+    echo "[R5.9] 另一个运行器已在运行 (pid=$lpid)，拒绝并发启动" >&2
+    exit 3
+  fi
+  echo "[R5.9] 清理陈旧的锁文件 (pid=$lpid 已不在)" >&2
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"' EXIT INT TERM
+
 PAT="wave_gen_local_r210.launch|wave_udp_eval.launch|fast_clock.py|roscore -p $GEN_MASTER_PORT|roscore -p $REC_MASTER_PORT|rosmaster --core -p $GEN_MASTER_PORT|rosmaster --core -p $REC_MASTER_PORT"
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$MAIN_LOG"; }

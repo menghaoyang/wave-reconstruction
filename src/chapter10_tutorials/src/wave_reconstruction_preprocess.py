@@ -1,6 +1,6 @@
 """点云预处理与最佳帧选择模块。
 
-包含姿态反补偿、旋转/过滤、预过滤，以及按秒择优帧选择器。
+包含基于 ROS tf 的姿态反补偿、固定倾角旋转、预过滤，以及按秒择优帧选择器。
 """
 
 from collections import deque
@@ -9,6 +9,8 @@ from typing import Deque, Dict, Optional, Set, Tuple
 
 import numpy as np
 import rospy
+
+from wave_pose_tf import attitude_compensation_matrix, fixed_tilt_matrix
 
 try:
 	from scipy.spatial import cKDTree as _KDTree
@@ -144,37 +146,23 @@ def _compute_dirty_metrics(
 
 
 def _rotate_y(points: np.ndarray, degrees: float) -> np.ndarray:
-	"""绕 Y 轴顺时针旋转（俯视 +y）。"""
+	"""绕 Y 轴旋转（由 ROS tf.transformations 生成旋转矩阵）。"""
 	if points.size == 0:
 		return points
-	rad = np.deg2rad(degrees)
-	c = np.cos(rad)
-	s = np.sin(rad)
-	x, y, z = points[:, 0], points[:, 1], points[:, 2]
-	out = np.empty_like(points)
-	out[:, 0] = x * c + z * s
-	out[:, 1] = y
-	out[:, 2] = -x * s + z * c
-	return out
+	return _apply_fixed_rotation_matrix(points, fixed_tilt_matrix(degrees))
+
+
+def _apply_fixed_rotation_matrix(points: np.ndarray, rot_matrix: np.ndarray) -> np.ndarray:
+	"""应用固定倾角旋转矩阵（列向量约定 p' = R p），保持输入 dtype。"""
+	if points.size == 0:
+		return points
+	matrix = np.asarray(rot_matrix, dtype=points.dtype)
+	return (points @ matrix.T).astype(points.dtype, copy=False)
 
 
 def build_rotation_compensation_matrix(rot_angles_deg: np.ndarray) -> np.ndarray:
 	"""根据 roll/pitch（度）构建姿态反补偿矩阵，yaw 仅记录不参与补偿。"""
-	angles = np.array(rot_angles_deg, dtype=np.float32, copy=False)
-	if angles.size < 2:
-		angles = np.pad(angles, (0, max(0, 2 - angles.size)), mode="constant")
-	roll, pitch = np.deg2rad(angles[:2])
-	cr, sr = np.cos(roll), np.sin(roll)
-	cp, sp = np.cos(pitch), np.sin(pitch)
-	# 发布端为 Rz * Ry * Rx，这里取逆：R^{-1} = R^T
-	return np.array(
-		[
-			[cp, sp * sr, sp * cr],
-			[0.0, cr, -sr],
-			[-sp, cp * sr, cp * cr],
-		],
-		dtype=np.float32,
-	)
+	return attitude_compensation_matrix(rot_angles_deg)
 
 
 def _apply_rotation_compensation(points: np.ndarray, rot_angles_deg: np.ndarray) -> np.ndarray:
@@ -223,9 +211,12 @@ def _prefilter_high_tail_by_x_bands(
 	points_in: np.ndarray,
 	prefilter_high: float,
 	prefilter_fallback_enable: bool,
-) -> Optional[np.ndarray]:
+	return_keep_indices: bool = False,
+	):
 	"""按 x 三段分别做高 z 尾部裁剪。"""
 	if points_in is None or points_in.size == 0:
+		if return_keep_indices:
+			return points_in, np.zeros((0,), dtype=np.int64)
 		return points_in
 	keep_mask = np.zeros(points_in.shape[0], dtype=bool)
 	for band_mask in _split_x_band_masks(points_in, n_bands=3):
@@ -242,8 +233,14 @@ def _prefilter_high_tail_by_x_bands(
 		band_indices = np.flatnonzero(band_mask)
 		keep_mask[band_indices[band_keep]] = True
 	if not np.any(keep_mask):
+		if return_keep_indices:
+			return None, np.zeros((0,), dtype=np.int64)
 		return None
-	return points_in[keep_mask]
+	indices = np.flatnonzero(keep_mask).astype(np.int64)
+	filtered = points_in[indices]
+	if return_keep_indices:
+		return filtered, indices
+	return filtered
 
 
 def _local_median_surface(points: np.ndarray) -> np.ndarray:
@@ -284,7 +281,9 @@ def preprocess_points(
 	rot_comp_matrix: Optional[np.ndarray] = None,
 	y_min: float = float("-inf"),
 	y_max: float = float("inf"),
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], str, Tuple[int, int, int]]:
+	return_keep_indices: bool = False,
+	fixed_rot_matrix: Optional[np.ndarray] = None,
+):
 	"""先 x/y 过滤，再固定旋转，并在 rotated 基础上生成姿态补偿分支。
 
 	y_min/y_max 默认 ±inf 即不裁剪（保持与原行为完全一致）。给定有限值时与 x 一同
@@ -296,24 +295,61 @@ def preprocess_points(
 	- points_xfiltered  为原始坐标下 x/y 过滤后、旋转前的点云，用于 /livox/lidar_xfiltered
 	- reason 用于上层统计/日志："ok"/"x_empty"
 	- skips 为 (skip_x_empty, 0, 0)
+
+	fixed_rot_matrix 为 ROS tf 静态变换给出的固定倾角旋转矩阵；缺省时按
+	rotation_deg 用 tf.transformations 现场生成，保持旧行为。
 	"""
 	# 先过滤 Livox 无效零点 (0,0,0)：无反射光束填充为严格零，skip_nans 不过滤它们
+	source_indices = np.arange(points.shape[0], dtype=np.int64)
 	valid_mask = (points[:, 0] != 0.0) | (points[:, 1] != 0.0) | (points[:, 2] != 0.0)
 	points = points[valid_mask]
+	source_indices = source_indices[valid_mask]
 	mask = (points[:, 0] >= x_min) & (points[:, 0] <= x_max)
 	if np.isfinite(y_min) or np.isfinite(y_max):
 		mask &= (points[:, 1] >= y_min) & (points[:, 1] <= y_max)
 	filtered = points[mask]
+	kept_indices = source_indices[mask]
 	if filtered.size == 0:
-		return None, None, None, "x_empty", (1, 0, 0)
-	rotated = _rotate_y(filtered, rotation_deg)
+		result = (None, None, None, "x_empty", (1, 0, 0))
+		return result + (kept_indices,) if return_keep_indices else result
+	rotated = (_apply_fixed_rotation_matrix(filtered, fixed_rot_matrix)
+	           if fixed_rot_matrix is not None else _rotate_y(filtered, rotation_deg))
 	compensated = None
 	if rot_compensate_enable and rot_angles_ok and rot_angles_deg is not None:
 		if rot_comp_matrix is not None:
 			compensated = _apply_rotation_compensation_matrix(rotated, rot_comp_matrix)
 		else:
 			compensated = _apply_rotation_compensation(rotated, rot_angles_deg)
-	return rotated, compensated, filtered, "ok", (0, 0, 0)
+	result = (rotated, compensated, filtered, "ok", (0, 0, 0))
+	return result + (kept_indices,) if return_keep_indices else result
+
+
+def _filter_return(points: Optional[np.ndarray], keep_indices: np.ndarray,
+				   return_keep_indices: bool):
+	if not return_keep_indices:
+		return points
+	return points, np.asarray(keep_indices, dtype=np.int64)
+
+
+def propagate_noise_labels(labels: Optional[np.ndarray], keep_indices: np.ndarray):
+	"""按当前过滤器的输入行索引同步裁剪帧内噪点真值标签。"""
+	if labels is None:
+		return None
+	labels = np.asarray(labels)
+	indices = np.asarray(keep_indices, dtype=np.int64).reshape(-1)
+	if labels.ndim != 1:
+		raise ValueError("noise labels must be one-dimensional")
+	if indices.size and (int(indices.min()) < 0 or int(indices.max()) >= labels.size):
+		raise IndexError("keep index is outside the label array")
+	return labels[indices].copy()
+
+
+def _prefilter_return(points: Optional[np.ndarray], reason: str,
+				  skips: Tuple[int, int, int], keep_indices: np.ndarray,
+				  return_keep_indices: bool):
+	if not return_keep_indices:
+		return points, reason, skips
+	return points, reason, skips, np.asarray(keep_indices, dtype=np.int64)
 
 
 def apply_prefilter_mad(
@@ -329,7 +365,8 @@ def apply_prefilter_mad(
 	tide_m: float = float("nan"),
 	tide_anchor_margin_m: float = 4.0,
 	mad_abs_clip_m: float = 0.0,
-) -> Tuple[Optional[np.ndarray], str, Tuple[int, int, int]]:
+	return_keep_indices: bool = False,
+):
 	"""对进入 B 队列前的点云执行预过滤与 MAD。
 
 	说明：预过滤仅裁剪高 z 尾部，不再裁剪低 z 分位（方法一的绝对下界由 tide_anchor_margin_m 控制）。
@@ -340,10 +377,11 @@ def apply_prefilter_mad(
 	mad_abs_clip_m      : MAD 前的绝对残差硬截断（m）；> 0 时先剔除 |residual| > 此值的点，
 	                      再在截断后的点集上重新估计 MAD 阈值，防止大浪时阈值被极端噪点拉宽。
 	"""
+	keep_indices = np.arange(points_in.shape[0], dtype=np.int64) if points_in is not None else np.zeros((0,), dtype=np.int64)
 	if not prefilter_enable:
 		if dirty_state is not None:
 			dirty_state.last_mode = "disabled"
-		return points_in, "ok", (0, 0, 0)
+		return _prefilter_return(points_in, "ok", (0, 0, 0), keep_indices, return_keep_indices)
 	# 方法一：潮位锚定绝对上下界（对称）——在分位裁剪之前先剔除明显偏离潮位的空中/水下噪点
 	# z > tide_m + tide_anchor_margin_m 的点（海鸥/浪花/雨滴）或
 	# z < tide_m - tide_anchor_margin_m 的点（水下结构/海底误返波）直接剔除，不受帧内分布影响
@@ -354,6 +392,7 @@ def apply_prefilter_mad(
 		mask_tide = (z_arr >= tide_floor) & (z_arr <= tide_ceil)
 		if mask_tide.any():
 			points_in = points_in[mask_tide]
+			keep_indices = keep_indices[mask_tide]
 	dirty_cfg = dirty_cfg if dirty_cfg is not None else PrefilterDirtyConfig(enable=False)
 	if dirty_state is not None:
 		dirty_state.resize(dirty_cfg.history_size)
@@ -387,20 +426,23 @@ def apply_prefilter_mad(
 		if dirty_state is not None:
 			dirty_state.last_mode = "tail_mad" if do_mad else "tail_only"
 	if not do_prefilter:
-		return points_in, "ok", (0, 0, 0)
-	filtered = _prefilter_high_tail_by_x_bands(
+		return _prefilter_return(points_in, "ok", (0, 0, 0), keep_indices, return_keep_indices)
+	filtered, tail_indices = _prefilter_high_tail_by_x_bands(
 		points_in,
 		prefilter_high,
 		prefilter_fallback_enable,
+		return_keep_indices=True,
 	)
-	if filtered.size == 0:
+	if filtered is None or filtered.size == 0:
 		if prefilter_fallback_enable:
-			filtered = _prefilter_high_tail_by_x_bands(points_in, 99.5, True)
-			if filtered.size == 0:
-				return None, "prefilter_empty", (0, 1, 0)
+			filtered, tail_indices = _prefilter_high_tail_by_x_bands(
+				points_in, 99.5, True, return_keep_indices=True)
+			if filtered is None or filtered.size == 0:
+				return _prefilter_return(None, "prefilter_empty", (0, 1, 0), np.zeros((0,), dtype=np.int64), return_keep_indices)
 		else:
-			return None, "prefilter_empty", (0, 1, 0)
+			return _prefilter_return(None, "prefilter_empty", (0, 1, 0), np.zeros((0,), dtype=np.int64), return_keep_indices)
 	points_out = filtered
+	keep_indices = keep_indices[tail_indices]
 	if do_mad and points_out.size > 0:
 		baseline = _local_median_surface(points_out)
 		zv = np.asarray(points_out[:, 2], dtype=float)
@@ -412,6 +454,7 @@ def apply_prefilter_mad(
 			mask_abs = np.abs(residual - med) <= mad_abs_clip_m
 			if mask_abs.any():
 				points_out = points_out[mask_abs]
+				keep_indices = keep_indices[mask_abs]
 				baseline = _local_median_surface(points_out)
 				zv = np.asarray(points_out[:, 2], dtype=float)
 				residual = zv - baseline
@@ -421,17 +464,19 @@ def apply_prefilter_mad(
 		mask_mad = np.abs(residual - med) <= th
 		if not mask_mad.any():
 			if prefilter_fallback_enable:
-				return points_out, "ok", (0, 0, 0)
-			return None, "mad_empty", (0, 0, 1)
+				return _prefilter_return(points_out, "ok", (0, 0, 0), keep_indices, return_keep_indices)
+			return _prefilter_return(None, "mad_empty", (0, 0, 1), np.zeros((0,), dtype=np.int64), return_keep_indices)
 		points_out = points_out[mask_mad]
-	return points_out, "ok", (0, 0, 0)
+		keep_indices = keep_indices[mask_mad]
+	return _prefilter_return(points_out, "ok", (0, 0, 0), keep_indices, return_keep_indices)
 
 
 def apply_sor(
 	points: np.ndarray,
 	k_neighbors: int,
 	std_ratio: float,
-) -> np.ndarray:
+	return_keep_indices: bool = False,
+):
 	"""方法五：统计离群点剔除 (Statistical Outlier Removal, SOR)。
 
 	对每个点计算到其 k 个最近邻的平均距离，若该均值距离 > 全局均值 + std_ratio * 全局标准差，
@@ -444,16 +489,17 @@ def apply_sor(
 	真实波浪点成簇分布，k-NN 距离小且稳定；孤立噪点 k-NN 距离显著偏大。
 	计算复杂度 O(N k log N)，使用 cKDTree。
 	"""
+	all_indices = np.arange(points.shape[0], dtype=np.int64) if points is not None else np.zeros((0,), dtype=np.int64)
 	if points is None or points.size == 0:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	if not _HAS_SCIPY:
 		rospy.logwarn_once("[prefilter][SOR] scipy 不可用，跳过统计离群点剔除")
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	k = max(1, int(k_neighbors))
 	if float(std_ratio) <= 0.0:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	if points.shape[0] <= k:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	tree = _KDTree(points[:, :3])
 	# query 返回 (distances, indices)，含自身（距离=0），取 [1:k+1] 跳过自身
 	dists, _ = tree.query(points[:, :3], k=k + 1)
@@ -463,15 +509,16 @@ def apply_sor(
 	threshold = global_mean + float(std_ratio) * global_std
 	mask = mean_dists <= threshold
 	if not mask.any():
-		return points  # 全部剔除时退化保留
-	return points[mask]
+		return _filter_return(points, all_indices, return_keep_indices)  # 全部剔除时退化保留
+	return _filter_return(points[mask], np.flatnonzero(mask), return_keep_indices)
 
 
 def apply_min_cluster_filter(
 	points: np.ndarray,
 	cluster_radius: float,
 	min_cluster_size: int,
-) -> np.ndarray:
+	return_keep_indices: bool = False,
+):
 	"""方法六：最小聚类尺寸过滤 (Minimum Cluster Size Filter)。
 
 	在 cluster_radius(m) 范围内做连通性分析，把所有点按空间邻近关系划分为若干连通簇，
@@ -480,15 +527,16 @@ def apply_min_cluster_filter(
 	真实波浪点成片、成簇，构成大尺度连通面；噪点通常是孤立单点或极小簇。
 	算法采用 BFS + cKDTree 批量扩展，复杂度约 O(N log N)。
 	"""
+	all_indices = np.arange(points.shape[0], dtype=np.int64) if points is not None else np.zeros((0,), dtype=np.int64)
 	if points is None or points.size == 0:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	if not _HAS_SCIPY:
 		rospy.logwarn_once("[prefilter][MCF] scipy 不可用，跳过最小聚类尺寸过滤")
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	r = float(cluster_radius)
 	min_sz = max(1, int(min_cluster_size))
 	if r <= 0.0 or points.shape[0] < min_sz:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	tree = _KDTree(points[:, :3])
 	n = points.shape[0]
 	labels = -np.ones(n, dtype=np.int32)  # -1 = 未访问
@@ -515,15 +563,16 @@ def apply_min_cluster_filter(
 	keep_set = set(keep_clusters.tolist())
 	mask = np.array([labels[i] in keep_set for i in range(n)], dtype=bool)
 	if not mask.any():
-		return points  # 退化保留
-	return points[mask]
+		return _filter_return(points, all_indices, return_keep_indices)  # 退化保留
+	return _filter_return(points[mask], np.flatnonzero(mask), return_keep_indices)
 
 
 def apply_ror(
 	points: np.ndarray,
 	radius: float,
 	min_neighbors: int,
-) -> np.ndarray:
+	return_keep_indices: bool = False,
+):
 	"""方法三：半径离群点剔除 (Radius Outlier Removal)。
 
 	对每个点在 radius(m) 内统计邻居数（含自身），邻居数 < min_neighbors 的点视为孤立噪点剔除。
@@ -531,23 +580,24 @@ def apply_ror(
 	计算复杂度 O(N log N)，使用 cKDTree。
 	不可用 scipy 时直接返回原始点云（降级处理）。
 	"""
+	all_indices = np.arange(points.shape[0], dtype=np.int64) if points is not None else np.zeros((0,), dtype=np.int64)
 	if points is None or points.size == 0:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	if not _HAS_SCIPY:
 		rospy.logwarn_once("[prefilter][ROR] scipy 不可用，跳过半径离群点剔除")
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	if int(min_neighbors) <= 0 or float(radius) <= 0.0:
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	# 点数不足 min_neighbors 时不可能有任何点满足邻居条件，直接返回原点云
 	if points.shape[0] < int(min_neighbors):
-		return points
+		return _filter_return(points, all_indices, return_keep_indices)
 	tree = _KDTree(points[:, :3])
 	# query_ball_point 返回每个点 radius 内所有邻居（含自身），count_only=True 更快
 	counts = tree.query_ball_point(points[:, :3], r=float(radius), return_length=True)
 	mask = np.asarray(counts, dtype=int) >= int(min_neighbors)
 	if not mask.any():
-		return points  # 全部剔除时退化保留，避免帧丢失
-	return points[mask]
+		return _filter_return(points, all_indices, return_keep_indices)  # 全部剔除时退化保留，避免帧丢失
+	return _filter_return(points[mask], np.flatnonzero(mask), return_keep_indices)
 
 
 class TemporalConsistencyFilter:
@@ -584,14 +634,15 @@ class TemporalConsistencyFilter:
 		iz = np.floor(points[:, 2] / vs).astype(np.int32)
 		return set(zip(ix.tolist(), iy.tolist(), iz.tolist()))
 
-	def update_and_filter(self, points: np.ndarray) -> np.ndarray:
+	def update_and_filter(self, points: np.ndarray, return_keep_indices: bool = False):
 		"""用当前帧更新占用计数，返回保留时序一致点的点云。
 
 		冷启动阶段（帧数 < window_frames）：尚未累积足够帧，直接返回原始点云，
 		避免冷启动阶段因计数不足而大量误删真实海浪点。
 		"""
+		all_indices = np.arange(points.shape[0], dtype=np.int64) if points is not None else np.zeros((0,), dtype=np.int64)
 		if points is None or points.size == 0:
-			return points
+			return _filter_return(points, all_indices, return_keep_indices)
 		cur_set = self._voxelize(points)
 		# 滑出窗口的帧：将其体素计数 -1
 		if len(self._frame_sets) == self.window_frames:
@@ -607,7 +658,7 @@ class TemporalConsistencyFilter:
 			self._counts[key] = self._counts.get(key, 0) + 1
 		# 冷启动：帧数不足，直接返回
 		if len(self._frame_sets) < self.min_frame_count:
-			return points
+			return _filter_return(points, all_indices, return_keep_indices)
 		# 过滤：只保留出现次数 >= min_frame_count 的体素内的点
 		vs = self.voxel_size_m
 		ix = np.floor(points[:, 0] / vs).astype(np.int32)
@@ -618,8 +669,8 @@ class TemporalConsistencyFilter:
 			for i in range(len(points))
 		], dtype=bool)
 		if not keep.any():
-			return points  # 全部剔除时退化保留
-		return points[keep]
+			return _filter_return(points, all_indices, return_keep_indices)  # 全部剔除时退化保留
+		return _filter_return(points[keep], np.flatnonzero(keep), return_keep_indices)
 
 	def reset(self) -> None:
 		self._frame_sets.clear()

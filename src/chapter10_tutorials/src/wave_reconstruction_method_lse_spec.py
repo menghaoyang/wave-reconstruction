@@ -138,6 +138,44 @@ def _parab_tp(f, e, mask, df):
     return tp
 
 
+def predict_lse_surface(model_snapshot, samples_txy):
+    """用 LSE Stage B 快照预测 ``[t_sec, x_m, y_m]`` 位置的波面高度。
+
+    快照或输入无效时返回与输入行数相同的 NaN 数组，供调用方 fail-open 为 UNKNOWN。
+    """
+    try:
+        samples = np.asarray(samples_txy, dtype=np.float64)
+    except (TypeError, ValueError):
+        return np.zeros((0,), dtype=np.float64)
+    if samples.ndim != 2 or samples.shape[1] < 3:
+        return np.full((0,), float("nan"), dtype=np.float64)
+    n = samples.shape[0]
+    invalid = np.full((n,), float("nan"), dtype=np.float64)
+    if not isinstance(model_snapshot, dict) or n == 0:
+        return invalid
+    try:
+        direction = float(model_snapshot["dir_deg"])
+        time_origin = float(model_snapshot["time_origin_sec"])
+        frequencies = np.asarray(model_snapshot["f_line"], dtype=np.float64).reshape(-1)
+        a = np.asarray(model_snapshot["a_coef"], dtype=np.float64).reshape(-1)
+        b = np.asarray(model_snapshot["b_coef"], dtype=np.float64).reshape(-1)
+    except (KeyError, TypeError, ValueError):
+        return invalid
+    if (frequencies.size == 0 or a.size != frequencies.size or b.size != frequencies.size
+            or not np.isfinite(samples[:, :3]).all()
+            or not np.isfinite([direction, time_origin]).all()
+            or not np.isfinite(frequencies).all() or np.any(frequencies <= 0.0)
+            or not np.isfinite(a).all() or not np.isfinite(b).all()):
+        return invalid
+    theta = math.radians(direction)
+    omega = 2.0 * math.pi * frequencies
+    wave_numbers = omega * omega / G
+    along = samples[:, 1] * math.cos(theta) + samples[:, 2] * math.sin(theta)
+    phase = (samples[:, 0, None] - time_origin) * omega[None, :] \
+        - along[:, None] * wave_numbers[None, :]
+    return np.sum(a[None, :] * np.cos(phase) + b[None, :] * np.sin(phase), axis=1)
+
+
 def _golden(f, lo, hi, tol):
     invphi = (math.sqrt(5.0) - 1.0) / 2.0
     a, b = lo, hi
@@ -177,7 +215,8 @@ def estimate_lse_spectrum(samples, window_sec=120.0, decim_hz=1.0,
                tp_swell_a=float("nan"), tp_wind_a=float("nan"),
                tp_swell_fix=float("nan"), tp_wind_fix=float("nan"),
                band_used="none", tp1_est=float("nan"),
-               rss_norm=float("nan"), n_samples=0, span_sec=0.0, valid=False)
+               rss_norm=float("nan"), n_samples=0, span_sec=0.0, valid=False,
+               model_snapshot=None)
     if samples is None:
         return out
     s = np.asarray(samples, dtype=np.float64)
@@ -372,6 +411,15 @@ def estimate_lse_spectrum(samples, window_sec=120.0, decim_hz=1.0,
     out["a_coef"] = a
     out["b_coef"] = b
     out["f_line"] = f
+    out["model_snapshot"] = {
+        "dir_deg": float(th_hat),
+        "f_line": np.array(f, dtype=np.float64, copy=True),
+        "a_coef": np.array(a, dtype=np.float64, copy=True),
+        "b_coef": np.array(b, dtype=np.float64, copy=True),
+        "time_origin_sec": float(t_raw[0]),
+        "window_start_sec": float(t_raw[0]),
+        "window_end_sec": float(t_raw[-1]),
+    }
     out.update(dir_deg=th_hat, sigma_deg=sigma, hm0_m=hm0, tp_s=tp,
                tp_s_interp=tp_i, tm01_s=tm01, tp_swell_s=tp_sw, tp_wind_s=tp_wd,
                tp_swell_a=tp_sw_a, tp_wind_a=tp_wd_a,

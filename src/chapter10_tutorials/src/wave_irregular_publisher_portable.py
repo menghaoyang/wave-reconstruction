@@ -160,6 +160,46 @@ def _generate_noise_points(rng, k, mode, x_min, x_max, y_min, y_max,
     return np.column_stack((xs, ys, zs)).astype(np.float32)
 
 
+def _generate_above_surface_noise(rng, k, x_min, x_max, y_min, y_max,
+                                  surface_fn, offset_min_m, offset_max_m,
+                                  layout="isolated", cluster_count=3,
+                                  cluster_spread_xy=(0.5, 0.5)):
+    """生成高于真值波面的空中噪点，输出 ``(k,3)`` float32。"""
+    k = int(k)
+    if k <= 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    if surface_fn is None:
+        raise ValueError("surface_fn is required for above-surface noise")
+    if layout not in ("isolated", "clustered"):
+        raise ValueError("layout must be 'isolated' or 'clustered'")
+    x_min, x_max = float(x_min), float(x_max)
+    y_min, y_max = float(y_min), float(y_max)
+    if not (x_min < x_max and y_min < y_max):
+        raise ValueError("noise domain bounds must be increasing")
+    if layout == "isolated":
+        xs = rng.uniform(x_min, x_max, k)
+        ys = rng.uniform(y_min, y_max, k)
+    else:
+        n_clusters = max(1, min(int(cluster_count), k))
+        centers_x = rng.uniform(x_min, x_max, n_clusters)
+        centers_y = rng.uniform(y_min, y_max, n_clusters)
+        cluster_ids = rng.integers(0, n_clusters, size=k)
+        spread = np.asarray(cluster_spread_xy, dtype=float).reshape(-1)
+        if spread.size != 2 or not np.isfinite(spread).all() or np.any(spread < 0.0):
+            raise ValueError("cluster_spread_xy must contain two finite nonnegative values")
+        xs = np.clip(centers_x[cluster_ids] + rng.normal(0.0, spread[0], k), x_min, x_max)
+        ys = np.clip(centers_y[cluster_ids] + rng.normal(0.0, spread[1], k), y_min, y_max)
+    eta = np.asarray(surface_fn(xs, ys), dtype=float).reshape(-1)
+    if eta.size != k or not np.isfinite(eta).all():
+        raise ValueError("surface_fn must return one finite height per input coordinate")
+    lo = float(offset_min_m)
+    hi = float(offset_max_m)
+    if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 < lo <= hi):
+        raise ValueError("height offsets must be finite, positive, and ordered")
+    zs = eta + rng.uniform(lo, hi, k)
+    return np.column_stack((xs, ys, zs)).astype(np.float32)
+
+
 def compute_time_domain_h13(
     components: List[Tuple[float, float, float, float, float]],
     window_sec: float,
@@ -998,6 +1038,11 @@ def main() -> None:
     noise_z_max = float(rospy.get_param("~noise_z_max", 1.5))
     noise_sigma_z = float(rospy.get_param("~noise_sigma_z", 0.2))
     noise_seed = int(rospy.get_param("~noise_seed", 2028))
+    noise_layout = str(rospy.get_param("~noise_layout", "isolated"))
+    noise_offset_min_hs = float(rospy.get_param("~noise_offset_min_hs", 0.25))
+    noise_offset_max_hs = float(rospy.get_param("~noise_offset_max_hs", 1.0))
+    noise_cluster_count = int(rospy.get_param("~noise_cluster_count", 3))
+    noise_cluster_spread_xy = rospy.get_param("~noise_cluster_spread_xy", [0.5, 0.5])
     rospy.set_param("~noise_live", int(noise_per_frame) if noise_enable else 0)
     if noise_enable:
         rospy.loginfo("[NOISE] enable mode=%s K=%d z=[%.2f,%.2f] sigma=%.2f seed=%d",
@@ -1810,13 +1855,26 @@ def main() -> None:
         # ── R4.2 噪声注入（默认关闭；head-K 约定：噪声点固定帧数组前 K 个）──
         # 注入位于背波面剔除之后、平台旋转之前（传感器系杂波，随旋转一并进入接收端）
         if noise_enable and noise_per_frame > 0:
-            noise_pts = _generate_noise_points(
-                rng_noise, int(noise_per_frame), noise_mode,
-                float(x_offset), float(x_offset + length_x),
-                -float(width_y) / 2.0, float(width_y) / 2.0,
-                noise_z_min, noise_z_max, noise_sigma_z,
-                surface_fn=(lambda nx, ny: _compute_surface_and_slope(nx, ny, t)[0])
-                if noise_mode == "surface" else None)
+            if noise_mode == "above_surface":
+                noise_pts = _generate_above_surface_noise(
+                    rng_noise, int(noise_per_frame),
+                    float(x_offset), float(x_offset + length_x),
+                    -float(width_y) / 2.0, float(width_y) / 2.0,
+                    lambda nx, ny: _compute_surface_and_slope(nx, ny, t)[0],
+                    noise_offset_min_hs * hs_now,
+                    noise_offset_max_hs * hs_now,
+                    layout=noise_layout,
+                    cluster_count=noise_cluster_count,
+                    cluster_spread_xy=noise_cluster_spread_xy,
+                )
+            else:
+                noise_pts = _generate_noise_points(
+                    rng_noise, int(noise_per_frame), noise_mode,
+                    float(x_offset), float(x_offset + length_x),
+                    -float(width_y) / 2.0, float(width_y) / 2.0,
+                    noise_z_min, noise_z_max, noise_sigma_z,
+                    surface_fn=(lambda nx, ny: _compute_surface_and_slope(nx, ny, t)[0])
+                    if noise_mode == "surface" else None)
             if noise_pts.shape[0] > 0:
                 pts_pub = np.vstack((noise_pts, pts_pub)).astype(np.float32)
 

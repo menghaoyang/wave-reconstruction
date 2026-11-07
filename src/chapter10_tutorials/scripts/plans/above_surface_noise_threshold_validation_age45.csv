@@ -1,0 +1,2 @@
+cell,enabled,wave_seed,noise_seed,hs,dir_deg,noise_per_frame,noise_layout,offset_hs,filter_tag,converge_sec,measure_sec
+threshold_validation_age45_s109,1,109,9109,2.0,45,0,-,0,F0,300,60

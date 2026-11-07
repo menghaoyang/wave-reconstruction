@@ -185,14 +185,65 @@ def assign_probe_boxes(px: np.ndarray, py: np.ndarray, boxes: np.ndarray):
 	return assign
 
 
+def _window_tapers(n: int, window: str = "tukey", n_tapers: int = 1):
+	"""返回一组窗/锥度（各长度 n），用于周期图平均。
+
+	- n_tapers > 1：正弦锥度（Riedel-Sørensen，DPSS 的解析近似）。**关键优势**：
+	  不缩短段长就能把谱估计的有效自由度提高约 n_tapers 倍。Hann 的等效观测长度
+	  只有约 N/2（相对矩形窗，Hm0 标准差约为 2 倍），而 K 个正交锥度的平均可把
+	  方差压到约 1/√K，且频率分辨率 df 不变。
+	- window="hann" / "rect" / "tukey"（默认）：tukey(0.25) 旁瓣可控，而有效观测
+	  长度只损失 12.5%，优于 Hann 的约 50%。
+	"""
+	k = max(1, int(n_tapers))
+	if k > 1:
+		t = np.arange(n, dtype=float)
+		norm = math.sqrt(2.0 / (n + 1.0))
+		return [norm * np.sin(math.pi * (j + 1) * (t + 1) / (n + 1.0)) for j in range(k)]
+	name = str(window).lower()
+	if name == "hann":
+		return [np.hanning(n)]
+	if name == "rect":
+		return [np.ones(n)]
+	r = max(1, int(round(0.125 * n)))
+	w = np.ones(n)
+	w[:r] = 0.5 * (1.0 - np.cos(np.pi * np.arange(r) / r))
+	w[-r:] = w[:r][::-1]
+	return [w]
+
+
 def _probe_spectrum(
 	series_list,
 	min_period: float,
 	max_period: float,
 	seg_sec: float = 295.0,
 	overlap: float = 0.5,
+	window: str = "hann",
+	n_tapers: int = 1,
+	level_mode: str = "variance",
+	diag: Optional[dict] = None,
 ) -> Optional[Tuple[float, float, int, np.ndarray, np.ndarray]]:
-	"""多探针集合谱：固定段长 Hann 周期图在全部探针×全部段上平均 → (Hm0, Tp, n_used, freqs, S)。
+	"""多探针集合谱：固定段长窗/多锥度周期图在全部探针×全部段上平均 → (Hm0, Tp, n_used, freqs, S)。
+
+	R5.0 能量口径改造（2026-11-01）。定量依据见 `tools/diag_collspec_rootcause2.py`
+	与 `src/docs/report/20261101_five_estimators_paper/集合谱Hm0偏低本质分析与修复.md`：
+	`level_mode="variance"`（默认）时 **Hm0 不再取自谱积分，而取自同一批探针序列的
+	集合方差**（Parseval 恒等 m0 = var(η)），S 按 ∫S df ≡ m0 保形缩放。
+	  理由：谱积分与序列方差是同一个量，但"单段周期图"对 m0 是极低自由度的估计量，
+	  再经 Hm0=4√m̂0 的凹性读数与末端中位数，实测系统性偏低 −5%~−29%；120 种子仿真
+	  显示该偏差随平均段数 K 单调消失（K=1 −2.6% / K=13 −0.0% / K=28 +0.3%），故属
+	  统计自由度问题而非物理缺陷（理想固定点连续采样与随机撒点结果逐位相同，阵列
+	  响应与点饥饿均已被排除）。方差估计不受 K 约束，偏差回落到 4σ 的 ±5%。
+	  谱形状完整保留：Tp / Tm01 / 双峰均取自 S，且它们对标度不变。
+	`level_mode="spectral"` 保留旧行为，供 A/B 对照。
+	n_used 语义修正：返回**参与平均的周期图个数**（段数 × 锥度数）。此前该值被发布成
+	"n_probes_used"，线上恒为 1 —— 即实际只有 1 个周期图、完全没有平均。
+
+	窗/锥度默认 hann + 单锥度，是刻意选择：能量与形状已解耦，一律用方差定标时窗
+	型对 Hm0 **完全无影响**（实测 spectral→variance 后 hann/K1 与 tukey/K4 的 Hm0
+	逐位相同），而形状（Tp/峰位）需要**最低泄漏 + 最窄主瓣**，故保留生产上已验证的
+	Hann 单锥度。多锥度（K>1）虽能压低谱方差，但主瓣变宽会把双峰之间的谷底填高，
+	实测使 Tp 从 15.3 s 漂到 13.9 s，仅在 level_mode="spectral" 下才值得启用。
 
 	R3.8 采纳：段长 120→300 s（df 1/120→1/300，与 lse_spectrum 同分辨率，双峰互泄
 	减弱）+ 50% 重叠（段数增加，谱方差下降）。
@@ -202,20 +253,75 @@ def _probe_spectrum(
 	≥ 帧间隔余量，df=1/295 与 1/300 口径差 <2%。"""
 	seg_list = []
 	dt_ref = None
+	# ── 能量口径（与谱完全解耦，放在最前）────────────────────────────
+	# Hm0 = 4√m0 的 m0 就是方差。谱只是方差的一种低自由度实现，没有理由
+	# 让"能不能算出谱"去决定"能不能报能量"。缓存短（CPU 抖动/帧率下降）
+	# 时谱算不出，但方差仍然可估。阈值放到 8 个样本。
+	probe_var = []
+	for series in series_list:
+		if series is None or len(series) < 8:
+			continue
+		_z = np.array([zz for _, zz in series], dtype=float)
+		_v = float(np.var(_z))
+		if np.isfinite(_v) and _v > 0.0:
+			probe_var.append(_v)
+	probe_var_med = float(np.median(probe_var)) if probe_var else None
+	hm0_var = 4.0 * float(np.sqrt(probe_var_med)) if probe_var_med else float("nan")
+	n_probes_energy = len(probe_var)
+
+	def _emit_energy_only(reason: str):
+		"""谱成形不了时仍出能量口径（variance 模式下 Hm0 不依赖谱）。"""
+		if str(level_mode).lower() != "variance" or not np.isfinite(hm0_var):
+			return None
+		if diag is not None:
+			diag.update({
+				"hm0_spec_raw": float("nan"),
+				"hm0_var_raw": float(hm0_var),
+				"capture_ratio": float("nan"),
+				"n_periodograms": 0,
+				"n_probes_spec": 0,
+				"n_probes_energy": int(n_probes_energy),
+				"seg_sec": float("nan"),
+				"seg_sec_req": float(seg_sec),
+				"level_mode": str(level_mode),
+				"spec_skip": str(reason),
+			})
+		return hm0_var, float("nan"), int(n_probes_energy), np.array([]), np.array([])
+
+	# ★ dt 探测不能带 span 门槛：否则 span<seg_sec 时 dt_ref 永远为 None，
+	#   自适应段长逻辑（下方 seg_eff）根本到不了。这里只按"序列足够长"探测。
+	for series in series_list:
+		if series is None or len(series) < 16:
+			continue
+		t_arr = np.array([t for t, _ in series], dtype=float)
+		if t_arr.size < 2:
+			continue
+		d_med = float(np.median(np.diff(t_arr)))
+		if d_med > 0.0:
+			dt_ref = min(0.5, max(0.05, d_med))
+			break
+
+	if dt_ref is None:
+		return _emit_energy_only("too_few_samples")
+
+	# ★ 自适应段长（R5.3 在线验证发现）：原实现要求 span ≥ seg_sec(=295) 才准入，
+	#   而 ZC 缓冲按 t_now−300 s 截断、帧间隔 ~0.95 s，稳态 span 在 289–299 间抖动
+	#   （探针偶发漏采）。一旦 span<295 就整条链返回 None —— 实测约 50% 帧丢谱，
+	#   probe_grid 在 600 s 内只发布 5 次。现改为：可用 span 不足时把段长收缩到
+	#   span−2·dt（保底 0.70×seg_sec），只留一个硬下限不留抖动阈值。
+	span_avail = 0.0
 	for series in series_list:
 		if series is None or len(series) < 64:
 			continue
-		t_arr = np.array([t for t, _ in series], dtype=float)
-		z_arr = np.array([z for _, z in series], dtype=float)
-		if t_arr[-1] - t_arr[0] < seg_sec:
-			continue
-		d_med = float(np.median(np.diff(t_arr)))
-		dt_ref = min(0.5, max(0.05, d_med))
-		break
-
-	if dt_ref is None:
-		return None
-	n_seg = max(64, int(round(seg_sec / dt_ref)))
+		_s = float(series[-1][0] - series[0][0])
+		if _s > span_avail:
+			span_avail = _s
+	seg_min = 0.70 * float(seg_sec)
+	if span_avail < seg_min:
+		return _emit_energy_only("span_short")
+	seg_eff = min(float(seg_sec), span_avail - 2.0 * float(dt_ref))
+	seg_eff = max(seg_eff, seg_min)
+	n_seg = max(64, int(round(seg_eff / dt_ref)))
 	# 统一重采样到参考 dt（探针同帧率，通常一致；此处保证频率网格严格对齐）
 	uniform = []
 	for series in series_list:
@@ -225,48 +331,75 @@ def _probe_spectrum(
 			continue
 		t_arr = np.array([t for t, _ in series], dtype=float)
 		z_arr = np.array([z for _, z in series], dtype=float)
-		if t_arr.size < 2 or t_arr[-1] - t_arr[0] < seg_sec:
+		if t_arr.size < 2 or t_arr[-1] - t_arr[0] < seg_eff:
 			continue
 		tg = np.arange(t_arr[0], t_arr[-1], dt_ref)
 		zg = np.interp(tg, t_arr, z_arr)
 		uniform.append(zg - float(np.mean(zg)))
+
+
 	fs = 1.0 / dt_ref
-	win = np.hanning(n_seg)
-	win_sum_sq = float(np.sum(win ** 2))
+	taps = _window_tapers(n_seg, window, n_tapers)
 	specs = []
-	n_used = 0
 	step = max(1, int(round(n_seg * (1.0 - float(overlap)))))  # R3.8：50% 重叠
 	for zg in uniform:
 		pos = 0
 		while pos + n_seg <= zg.size:
 			seg = zg[pos : pos + n_seg]
-			zf = np.fft.rfft((seg - float(np.mean(seg))) * win)
-			# 单边 PSD：S(f)=2|F|²/(fs·Σw²)，∫S df = 段内方差（Parseval 一致）
-			specs.append(2.0 * np.abs(zf) ** 2 / (fs * win_sum_sq))
+			seg = seg - float(np.mean(seg))
+			for w in taps:
+				zf = np.fft.rfft(seg * w)
+				# 单边 PSD：S(f)=2|F|²/(fs·Σw²)，∫S df = 段内方差（Parseval 一致）
+				specs.append(2.0 * np.abs(zf) ** 2 / (fs * float(np.sum(w ** 2))))
 			pos += step
-			n_used += 1
 		if step >= n_seg:
 			break  # 无重叠时每序列只取首段（与旧逻辑一致）
 	if not specs:
-		return None
+		return _emit_energy_only("no_segment")
 	S = np.mean(np.vstack(specs), axis=0)
+	n_periodograms = len(specs)  # 参与平均的周期图个数（段数 × 锥度数）
+	n_probes_spec = len(uniform)  # 真正参与谱平均的探针数
 	freqs = np.fft.rfftfreq(n_seg, dt_ref)
 	df = fs / float(n_seg)
 	if df <= 0.0:
-		return None
-	# m0 全带积分；Tp 在有效波周期带内取峰
-	m0 = float(np.sum(S) * df)
-	if m0 <= 0.0:
-		return None
+		return _emit_energy_only("bad_df")
+	m0_spec = float(np.sum(S) * df)
+	if m0_spec <= 0.0:
+		return _emit_energy_only("zero_m0")
+	# ── 能量口径 ────────────────────────────────────────────────────────────
+	# spectral：m0 = 谱全带积分（1 段时即"单周期图"，自由度极低 ⇒ 系统性偏低）
+	# variance：m0 = 同批探针序列的集合方差（Parseval 恒等，无自由度问题）
+	if str(level_mode).lower() == "variance" and probe_var_med:
+		m0 = float(probe_var_med)
+		if m0 > 0.0:
+			S = S * (m0 / m0_spec)  # 保形标定：∫S df ≡ m0（Tp/Tm01 对标度不变）
+	else:
+		m0 = m0_spec
 	hm0 = 4.0 * float(np.sqrt(m0))
+	if diag is not None:
+		# 谱能量采集率：原始谱 Hm0 / 方差锚定 Hm0。≈1 表示谱自身无系统漏能；
+		# 明显<1 说明谱链路丢能量（段数少/窗过强/缓存未收敛），可直接作健康指标
+		diag.update(
+			{
+				"hm0_spec_raw": 4.0 * float(np.sqrt(m0_spec)),
+				"hm0_var_raw": 4.0 * float(np.sqrt(probe_var_med)) if probe_var_med else float("nan"),
+				"capture_ratio": float((4.0 * np.sqrt(m0_spec)) / hm0) if hm0 > 0 else float("nan"),
+				"n_periodograms": int(n_periodograms),
+				"n_probes_spec": int(n_probes_spec),
+				"n_probes_energy": int(len(probe_var)),
+				"seg_sec": float(seg_eff),
+				"seg_sec_req": float(seg_sec),
+				"level_mode": str(level_mode),
+			}
+		)
 	f_lo = 1.0 / max(float(max_period), 1e-6)
 	f_hi = 1.0 / max(float(min_period), 1e-6)
 	band = np.where((freqs >= f_lo) & (freqs <= f_hi))[0]
 	if band.size < 2:
-		return hm0, float("nan"), n_used, freqs, S
+		return hm0, float("nan"), n_probes_spec, freqs, S
 	idx = int(band[np.argmax(S[band])])
 	tp = 1.0 / max(freqs[idx], 1e-9)
-	return hm0, float(tp), n_used, freqs, S
+	return hm0, float(tp), n_probes_spec, freqs, S
 
 
 def spectral_peaks(
@@ -636,6 +769,9 @@ def update_probe_grid(
 	compute_period: float,
 	min_period: float,
 	max_period: float,
+	spec_window: str = "hann",
+	spec_tapers: int = 1,
+	spec_level_mode: str = "variance",
 ) -> Optional[Tuple[float, float, int, np.ndarray, np.ndarray]]:
 	"""每帧聚合网格探针样本，节流计算集合谱。
 
@@ -677,6 +813,7 @@ def update_probe_grid(
 			m = assign == i
 		else:
 			cx, cy = centers[i, 0], centers[i, 1]
+			r = float(radius_m)
 			m = (np.abs(x - cx) <= r) & (np.abs(y - cy) <= r)
 		if np.count_nonzero(m) < min_pts:
 			continue
@@ -693,4 +830,11 @@ def update_probe_grid(
 	if t_now - float(state.get("last_compute", 0.0)) < max(1.0, float(compute_period)):
 		return None
 	state["last_compute"] = t_now
-	return _probe_spectrum(series_list, min_period, max_period)
+	return _probe_spectrum(
+		series_list,
+		min_period,
+		max_period,
+		window=spec_window,
+		n_tapers=spec_tapers,
+		level_mode=spec_level_mode,
+	)

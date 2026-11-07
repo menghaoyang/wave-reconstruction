@@ -35,7 +35,7 @@ T95 = {1: 12.706204736, 2: 4.302652730, 3: 3.182446305, 4: 2.776445105,
 
 # 波高口径：SIG（/wave/params_sig）实测恒为逐帧空间偏差的 RMS（0.26 vs 真值 4.0，
 # 历史 R3.7 也是 0.072 vs 0.5），不是波高口径，本轮不列入。
-CALIBERS_HS = ("hs4sigma", "zc", "ens_hm0", "lse_hm0")
+CALIBERS_HS = ("hs4sigma", "tdsig", "zc", "ens_hm0", "lse_hm0")
 CALIBERS_DIR = ("lse", "probe", "grad")
 CELL_HS = {"h40": 4.0, "h30": 3.0, "h20": 2.0, "h10": 1.0, "h05": 0.5}
 GRID = {"h40": (-3.0, 3.0), "h30": (-3.0, 3.0), "h20": (-3.0, 3.0),
@@ -216,6 +216,10 @@ def analyze_cell(prefix_path, lo, hi, stride):
 
     hs_errors = {
         "hs4sigma": rel("hs_4sigma_ts_m", 1),
+        # 时域 SIG：Hs = 4·A_sig/1.4991，1.4991 由半正态上三分位条件期望解析给出，
+        # 因此它估计的是 4σ（谱矩量），真值取 m0 口径（index 1），与 R3.8 表 3 一致。
+        # 旧字段 sig_hs_m 因帧内空间均值作幅度参考而失效，正口径是 hs_tdsig_m。
+        "tdsig": rel("hs_tdsig_m", 1),
         "zc": rel("zc_h13_m", 0),
         "ens_hm0": median_echo_window(grid, 0, lo, hi, sim_t0, sim_t1),
     }

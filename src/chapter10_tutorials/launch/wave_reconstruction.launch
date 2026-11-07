@@ -24,7 +24,7 @@
 
   <!-- 空间与几何预处理：
     - x_min/x_max：下游处理前的 x 方向裁剪范围。
-    - rotation_deg：重建节点内部使用的静态旋转角（若节点逻辑启用）。 -->
+    - rotation_deg：固定安装倾角，由 tf2 静态变换发布并用于点云旋转。 -->
   <arg name="x_min" default="30.0" />
   <arg name="x_max" default="200.0" />
   <!-- y 方向裁剪：默认 NaN = 不裁剪（与历史行为一致）。拟合域尺寸扫描需要方域
@@ -59,21 +59,40 @@
   <arg name="imu_zero_enable" default="true" />
   <arg name="imu_zero_init_samples" default="100" />
   <arg name="imu_zero_from_imu_only" default="true" />
-  <!-- 船艏垂荡补偿：激光雷达安装在船艏，纵摇会引起垂向位移；船长210m时艏距重心约105m -->
-  <arg name="bow_heave_enable" default="true" />
-  <arg name="bow_distance_m" default="105.0" />
-  <!-- IMU 频域积分垂荡（IMU 在船尾驾驶室、LiDAR 在船艏的杠杆臂修正）：
-       - imu_heave_enable=true 时启用，对 linear_acceleration.z 做高通+频域两次积分得到 IMU 处垂荡，
-         再用 sin(pitch)*L_x + sin(roll)*(-L_y) 叠加得到船艏处的垂荡；
-       - 关闭时退回为旧的纯几何 bow_distance_m * sin(pitch) 修正；
-       - imu_lever_arm_x_m / y_m / z_m 为 IMU→LiDAR 在体坐标系下的位移分量（艏向x，左舷y，上方z）；
+  <!-- 固定倾角/动态位姿/杠杆臂补偿使用 ROS TF（tf2_ros + tf.transformations）：
+       - 固定倾角发布为静态变换 tilt_frame -> lidar_frame；
+       - IMU 动态姿态发布为动态变换 level_frame -> tilt_frame；
+       - IMU→LiDAR 杠杆臂发布为静态变换 tilt_frame -> lever_frame（纯平移），
+         运行时用 tf2 Buffer 查询 level_frame -> lever_frame 的 z 得到杠杆臂垂向位移；
+       - pose_tf_enable=false 时退回内置矩阵实现（不额外发布 TF）。 -->
+  <arg name="pose_tf_enable" default="true" />
+  <arg name="pose_tf_lidar_frame" default="livox_frame" />
+  <arg name="pose_tf_tilt_frame" default="livox_tilted" />
+  <arg name="pose_tf_level_frame" default="wave_level" />
+  <arg name="pose_tf_lever_frame" default="livox_imu_lever" />
+  <!-- 垂荡补偿（对姿态补偿后的点云叠加 z 平移）：
+       - imu_mount_position：IMU 安装位置。现场 IMU 已由船尾改到船艏（默认 bow），
+         IMU 与 LiDAR 同处船艏，杠杆臂≈0，垂荡即 IMU 积分结果；
+         stern 为历史布置（IMU 在船尾驾驶室、LiDAR 在船艏）。
+       - bow_heave_enable：垂荡补偿总开关（默认关闭；关闭时点云 z 不做垂荡平移）。
+       - bow_distance_m：船尾安装时 IMU→LiDAR 沿艏向距离（船长210m 取 105.0）；nan=按安装位置自动。
+       - imu_heave_lever_from_tf：杠杆臂垂向位移由 ROS tf2 计算（推荐）；
+         false 时用小角度解析式 Lx·sin(pitch) - Ly·sin(roll)。
+       - imu_heave_enable=true 时，对 linear_acceleration.z 做高通+频域两次积分得到 IMU 处垂荡，
+         再叠加杠杆臂得到 LiDAR 处垂荡；关闭时只做杠杆臂（船艏安装时约为 0）。
+       - imu_lever_arm_x_m / y_m / z_m：IMU→LiDAR 在船体坐标系下的位移分量（艏向x，左舷y，上方z），
+         nan=按 imu_mount_position 自动推断。
        - imu_heave_window_sec 滑窗长度（建议 ≥2 倍最大波周期），imu_heave_highpass_hz 高通截止。 -->
+  <arg name="imu_mount_position" default="bow" />
+  <arg name="bow_heave_enable" default="false" />
+  <arg name="bow_distance_m" default="nan" />
   <arg name="imu_heave_enable" default="false" />
   <arg name="imu_heave_window_sec" default="12.0" />
   <arg name="imu_heave_highpass_hz" default="0.05" />
-  <arg name="imu_lever_arm_x_m" default="$(arg bow_distance_m)" />
-  <arg name="imu_lever_arm_y_m" default="0.0" />
-  <arg name="imu_lever_arm_z_m" default="0.0" />
+  <arg name="imu_heave_lever_from_tf" default="true" />
+  <arg name="imu_lever_arm_x_m" default="nan" />
+  <arg name="imu_lever_arm_y_m" default="nan" />
+  <arg name="imu_lever_arm_z_m" default="nan" />
   <arg name="image_sync_enable" default="false" />
   <arg name="image_name_topic" default="/wave/image_name" />
 
@@ -231,6 +250,18 @@
   <arg name="prefilter_dirty_filter_score_threshold" default="0.35" />
   <arg name="prefilter_dirty_mad_score_threshold" default="0.65" />
   <arg name="prefilter_dirty_history_size" default="2" />
+  <arg name="noise_shadow_enable" default="false" />
+  <arg name="noise_shadow_residual_threshold_sigma" default="3.0" />
+  <arg name="noise_shadow_uncertainty_floor_m" default="0.05" />
+  <arg name="noise_shadow_support_radius_m" default="1.1" />
+  <arg name="noise_shadow_min_wave_support" default="2" />
+  <arg name="noise_shadow_cluster_radius_m" default="0.7" />
+  <arg name="noise_shadow_cluster_min_size" default="3" />
+  <arg name="noise_shadow_max_model_age_sec" default="20.0" />
+  <arg name="noise_shadow_max_rss_norm" default="0.6" />
+  <!-- 实验用：跟踪注入噪点真值，默认关闭且不改变生产点云 -->
+  <arg name="noise_truth_tracking_enable" default="false" />
+  <arg name="noise_truth_count" default="0" />
   <arg name="zc_window_sec" default="300.0" />
   <!-- 发布门限（2026-10-19）：稀疏 9m 域（1 点/m²，16×16 网格 fill≈0.25、
        mean≈1.16）下旧默认(0.5/3.0/30)会拒掉 ~2/3 帧，导致 SIG/ZC/探针序列/
@@ -250,6 +281,9 @@
   <!-- ZC 周期搜索频带：2.5~20s 对应海浪主频范围；rFFT 物理硬门与此一致 -->
   <arg name="zc_min_period" default="2.5" />
   <arg name="zc_max_period" default="20.0" />
+  <arg name="zc_smooth_window" default="3" />
+  <arg name="zc_smooth_window_sec" default="0.0" />
+  <arg name="zc_extrema_interp_enable" default="false" />
   <!-- ZC 探针半径与最小点数：半径扩大至 3/6m 以适配稀疏点云；min_points 降至 2 -->
   <arg name="zc_probe_min_points" default="2" />
   <!-- 探针阵列：3×3 不重叠（9m 域每盒 3×3m，方形盒半边长 1.5m 恰好铺满） -->
@@ -344,7 +378,7 @@
   <arg name="foxglove_port"            default="8765" />
   <arg name="foxglove_address"         default="0.0.0.0" />
   <arg name="topic_whitelist"
-       default="['/wave/params_udp','/wave/params','/wave/params_sig','/wave/params_hs_std','/wave/params_hs_ts','/wave/params_hs_apod','/wave/params_hs_zc_cal','/wave/params_hs_tdsig','/wave/params_tp_dual','/wave/params_zc','/wave/params_sig_local','/wave/grid_stats','/wave/debug_stats','/wave/diagnostics','/wave/reconstruction_timing','/wave/zc_probe_diagnostics','/wave/sig_local_band_diagnostics','/wave/reconstruction_error','/wave/probe_dir','/wave/grad_dir','/wave/probe_grid_params','/wave/probe_grid_spectrum','/wave/probe_grid_spec_psd','/wave/spectrum_image','/wave/summary_gen','/wave/summary_gen_h13','/wave/params_gen','/wave/params_error','/wave/params_error_stats','/livox/lidar_rotated','/livox/lidar_xfiltered','/rosout']" />
+       default="['/wave/params_udp','/wave/params','/wave/params_sig','/wave/params_hs_std','/wave/params_hs_ts','/wave/params_hs_apod','/wave/params_hs_zc_cal','/wave/params_hs_tdsig','/wave/params_tp_dual','/wave/params_zc','/wave/params_sig_local','/wave/grid_stats','/wave/debug_stats','/wave/diagnostics','/wave/reconstruction_timing','/wave/zc_probe_diagnostics','/wave/sig_local_band_diagnostics','/wave/reconstruction_error','/wave/probe_dir','/wave/grad_dir','/wave/probe_grid_params','/wave/probe_grid_spectrum','/wave/probe_grid_spec_psd','/wave/probe_grid_spec_norm','/wave/probe_box_diag','/wave/probe_spec_diag','/wave/dir_lse','/wave/lse_spectrum','/wave/lse_spec_calib','/wave/spectrum_image','/wave/summary_gen','/wave/summary_gen_h13','/wave/params_gen','/wave/params_error','/wave/params_error_stats','/livox/lidar_rotated','/livox/lidar_xfiltered','/rosout']" />
   <arg name="client_topic_whitelist"
        default="['/move_base_simple/goal','/clicked_point','/initialpose']" />
   <arg name="max_update_ms"            default="500" />
@@ -376,12 +410,19 @@
     <param name="imu_heave_enable" value="$(arg imu_heave_enable)" />
     <param name="imu_heave_window_sec" value="$(arg imu_heave_window_sec)" />
     <param name="imu_heave_highpass_hz" value="$(arg imu_heave_highpass_hz)" />
+    <param name="imu_heave_lever_from_tf" value="$(arg imu_heave_lever_from_tf)" />
     <param name="imu_lever_arm_x_m" value="$(arg imu_lever_arm_x_m)" />
     <param name="imu_lever_arm_y_m" value="$(arg imu_lever_arm_y_m)" />
     <param name="imu_lever_arm_z_m" value="$(arg imu_lever_arm_z_m)" />
     <param name="image_sync_enable" value="$(arg image_sync_enable)" />
     <param name="image_name_topic" value="$(arg image_name_topic)" />
     <param name="rotation_deg" value="$(arg rotation_deg)" />
+    <param name="pose_tf_enable" value="$(arg pose_tf_enable)" />
+    <param name="pose_tf_lidar_frame" value="$(arg pose_tf_lidar_frame)" />
+    <param name="pose_tf_tilt_frame" value="$(arg pose_tf_tilt_frame)" />
+    <param name="pose_tf_level_frame" value="$(arg pose_tf_level_frame)" />
+    <param name="pose_tf_lever_frame" value="$(arg pose_tf_lever_frame)" />
+    <param name="imu_mount_position" value="$(arg imu_mount_position)" />
 
     <!-- 空间裁剪窗口 -->
     <param name="x_min" value="$(arg x_min)" />
@@ -480,6 +521,17 @@
     <param name="publish_wave_model_cloud" value="$(arg publish_wave_model_cloud)" />
     <param name="rot_sync_queue_size" value="$(arg rot_sync_queue_size)" />
     <param name="prefilter_enable" value="$(arg prefilter_enable)" />
+    <param name="noise_truth_tracking_enable" value="$(arg noise_truth_tracking_enable)" />
+    <param name="noise_truth_count" value="$(arg noise_truth_count)" />
+    <param name="noise_shadow_enable" value="$(arg noise_shadow_enable)" />
+    <param name="noise_shadow_residual_threshold_sigma" value="$(arg noise_shadow_residual_threshold_sigma)" />
+    <param name="noise_shadow_uncertainty_floor_m" value="$(arg noise_shadow_uncertainty_floor_m)" />
+    <param name="noise_shadow_support_radius_m" value="$(arg noise_shadow_support_radius_m)" />
+    <param name="noise_shadow_min_wave_support" value="$(arg noise_shadow_min_wave_support)" />
+    <param name="noise_shadow_cluster_radius_m" value="$(arg noise_shadow_cluster_radius_m)" />
+    <param name="noise_shadow_cluster_min_size" value="$(arg noise_shadow_cluster_min_size)" />
+    <param name="noise_shadow_max_model_age_sec" value="$(arg noise_shadow_max_model_age_sec)" />
+    <param name="noise_shadow_max_rss_norm" value="$(arg noise_shadow_max_rss_norm)" />
     <param name="prefilter_z_low_pct" value="$(arg prefilter_z_low_pct)" />
     <param name="prefilter_z_high_pct" value="$(arg prefilter_z_high_pct)" />
     <param name="prefilter_mad_enable" value="$(arg prefilter_mad_enable)" />
@@ -512,6 +564,9 @@
     <param name="grad_dir_nb_radius" value="$(arg grad_dir_nb_radius)" />
     <param name="zc_min_period" value="$(arg zc_min_period)" />
     <param name="zc_max_period" value="$(arg zc_max_period)" />
+    <param name="zc_smooth_window" value="$(arg zc_smooth_window)" />
+    <param name="zc_smooth_window_sec" value="$(arg zc_smooth_window_sec)" />
+    <param name="zc_extrema_interp_enable" value="$(arg zc_extrema_interp_enable)" />
     <param name="tp_dual_enable" value="$(arg tp_dual_enable)" />
     <param name="tp_dual_min_period" value="$(arg tp_dual_min_period)" />
     <param name="tp_dual_max_period" value="$(arg tp_dual_max_period)" />
