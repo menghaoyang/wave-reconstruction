@@ -11,6 +11,9 @@
   <arg name="summary_topic" default="/wave/summary_gen" />
   <arg name="h13_topic" default="/wave/summary_gen_h13" />
   <arg name="rot_topic" default="/wit/imu" />
+  <!-- 姿态施加方向约定：sensor=物理正确（点云按 R_w 旋转，与发布 IMU 自洽）；
+       legacy=历史行为（pts @ R_wᵀ，与发布 IMU 方向相反，不能用于补偿验证） -->
+  <arg name="rot_apply_sense" default="sensor" />
   <arg name="image_name_topic" default="/wave/image_name" />
 
   <!-- 生成端核心参数 -->
@@ -109,6 +112,7 @@
       <param name="summary_topic" value="$(arg summary_topic)" />
       <param name="h13_topic" value="$(arg h13_topic)" />
       <param name="rot_topic" value="$(arg rot_topic)" />
+      <param name="rot_apply_sense" value="$(arg rot_apply_sense)" />
       <param name="image_name_topic" value="$(arg image_name_topic)" />
       <param name="rate" value="$(arg rate)" />
       <param name="image_name_rate" value="$(arg image_name_rate)" />
@@ -186,6 +190,7 @@
       <param name="summary_topic" value="$(arg summary_topic)" />
       <param name="h13_topic" value="$(arg h13_topic)" />
       <param name="rot_topic" value="$(arg rot_topic)" />
+      <param name="rot_apply_sense" value="$(arg rot_apply_sense)" />
       <param name="image_name_topic" value="$(arg image_name_topic)" />
       <param name="rate" value="$(arg rate)" />
       <param name="image_name_rate" value="$(arg image_name_rate)" />

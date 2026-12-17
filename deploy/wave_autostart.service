@@ -1,0 +1,36 @@
+[Unit]
+Description=Wave measurement stack (Livox lidar + WIT IMU + wave reconstruction)
+Documentation=file:/home/ouc/catkin_ws/start_wave_livox.sh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ouc
+Group=ouc
+# 关键：开机自启跑在 systemd 会话里，不带登录用户的附加组。
+# 不显式给 dialout 时 /dev/ttyUSB0（root:dialout 660）不可读写，
+# start_wave_livox.sh 的 preflight 会直接失败并以 exit 1 退出，
+# systemd 每 5 s 重启一次 —— 实测曾累计失败 12801 次。
+SupplementaryGroups=dialout
+WorkingDirectory=/home/ouc/catkin_ws
+Environment="HOME=/home/ouc"
+Environment="ROS_HOME=/home/ouc/.ros"
+# R6.26：开机自启也要显示 RViz。
+# start_wave_livox.sh 在 DISPLAY 为空时会传 rviz_enable:=false（防无 X 环境
+# 下 rviz 被 respawn="true" 反复重启）。因此这里显式给出 DISPLAY 与 XAUTHORITY，
+# 让 systemd 路径也走「带 RViz」的分支。
+# ⚠ 前提：本机以图形会话登录（DISPLAY=:0）。若改用其他显示号需同步改这里。
+# 若某天不需要 RViz（纯无头运行），把下面两行注释掉即可恢复旧行为。
+Environment="DISPLAY=:0"
+Environment="XAUTHORITY=/home/ouc/.Xauthority"
+ExecStart=/home/ouc/catkin_ws/start_wave_livox.sh
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

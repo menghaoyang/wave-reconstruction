@@ -625,6 +625,8 @@ def _gradient_structure_tensor_raw(
     pz: np.ndarray,
     radius: float = 1.5,
     min_nb: int = 1,  # R3.4：5→1（4 点帧点饥饿极限；原"每点≥5邻居"在 2×2 场必死）
+    max_neighbors: int = 64,
+    plane_subtract: bool = False,
 ) -> Optional[Tuple[float, float, float, int]]:
     """原始点云梯度结构张量（不插值网格，逐点邻域平面拟合）。
 
@@ -632,6 +634,10 @@ def _gradient_structure_tensor_raw(
     插值/填零虚构值，结构张量被填充模式钉死在网格轴（浪向输出恒 0~1°，
     R2.8/2.9/2.10 三轮浪向全部冻结）。本函数对每点取半径 radius 内邻居
     最小二乘拟合平面，梯度按邻居数加权累积。
+
+    工程约束（Livox 单帧 2.4 万点，密度可达数百点/m²）：
+      * 邻域分块计算，不构造 N×N 稠密矩阵（2.4 万点会直接 OOM，实测 9 GB）；
+      * max_neighbors>0 时每点随机截断邻居数，把逐点 lstsq 代价钉在有界范围。
 
     返回 (Sxx, Sxy, Syy, n_grad) 或 None（有效梯度不足，阈值 16）。
     """
@@ -641,26 +647,55 @@ def _gradient_structure_tensor_raw(
     n = px.size
     if n < min_nb + 1 or radius <= 0.0:
         return None
-    dx = px[:, None] - px[None, :]
-    dy = py[:, None] - py[None, :]
-    nb = (dx * dx + dy * dy) < radius * radius
-    np.fill_diagonal(nb, False)
+    # R6.17：`plane_subtract` 提供逐帧去平面，但**默认关闭**——实测它在本系统
+    # 的视场几何下会把真波梯度一起减掉：
+    #   视场是 40 m（x）× 3 m（y）的**细长条**，θ_true=55° 时 Sxx 5.76→0.96、
+    #   Sxy→−0.005，方向被推到 90.4°（真值 55°）。
+    # 原因：λ≈300 m 的波面在 40 m 跨度上本身就近似一个平面，静态 x 倾斜与波面
+    # x 梯度在整个窗口内**不可分**。要去掉静态倾斜必须用“逐格时间均值”那类
+    # 时序信息（如 LSE 的做法），不能靠逐帧平面。
+    # 保留开关供离线实验/其它几何使用。
+    if plane_subtract and n >= 4:
+        A = np.column_stack((np.ones(n), px, py))
+        try:
+            coef, *_ = np.linalg.lstsq(A, pz, rcond=None)
+            pz = pz - A @ coef
+        except Exception:
+            pass
+    r2 = radius * radius
     sxx = sxy = syy = 0.0
     n_grad = 0
-    for i in range(n):
-        sel = nb[i]
-        cnt = int(sel.sum())
-        if cnt < min_nb:
-            continue
-        X = px[sel] - px[i]
-        Y = py[sel] - py[i]
-        A = np.column_stack((X, Y, np.ones(X.size)))
-        coef, *_ = np.linalg.lstsq(A, pz[sel], rcond=None)
-        g0, g1 = float(coef[0]), float(coef[1])
-        sxx += g0 * g0
-        sxy += g0 * g1
-        syy += g1 * g1
-        n_grad += 1
+    rng = np.random.default_rng(0)
+    # 分块计算邻域：不再一次性构造 N×N 稠密矩阵。
+    # Livox 单帧约 2.4 万点时，dx/dy 各需 4.6 GB，会直接触发 OOM（实测 9 GB）。
+    block = max(1, int(2_000_000 // max(n, 1)))
+    for start in range(0, n, block):
+        stop = min(n, start + block)
+        dx = px[start:stop, None] - px[None, :]
+        dy = py[start:stop, None] - py[None, :]
+        nb = (dx * dx + dy * dy) < r2
+        idx = np.arange(start, stop)
+        nb[np.arange(stop - start), idx] = False
+        for local in range(stop - start):
+            sel = nb[local]
+            cnt = int(sel.sum())
+            if cnt < min_nb:
+                continue
+            if max_neighbors > 0 and cnt > max_neighbors:
+                cand = np.flatnonzero(sel)
+                cand = rng.choice(cand, size=max_neighbors, replace=False)
+                sel = np.zeros_like(sel)
+                sel[cand] = True
+            i = int(idx[local])
+            X = px[sel] - px[i]
+            Y = py[sel] - py[i]
+            A = np.column_stack((X, Y, np.ones(X.size)))
+            coef, *_ = np.linalg.lstsq(A, pz[sel], rcond=None)
+            g0, g1 = float(coef[0]), float(coef[1])
+            sxx += g0 * g0
+            sxy += g0 * g1
+            syy += g1 * g1
+            n_grad += 1
     if n_grad < 1:  # R3.4：门 16→1（4 点帧允许；原 ≥16）
         return None
     return sxx, sxy, syy, n_grad

@@ -48,8 +48,21 @@ class WiringTests(unittest.TestCase):
 
     def test_buffer_filled_when_dir_lse_disabled(self):
         # 关键回归：LSE 谱的输入缓冲不能依赖 dir_lse_enable
-        self.assertRegex(self.text, r"if self\.lse_spec_enable:\s*\n\s*try:\s*\n\s*_t_lse_spec")
-        self.assertIn("self._lse_buf.append(_t_lse_spec, points)", self.text)
+        self.assertRegex(
+            self.text,
+            r"if self\.lse_spec_enable:\s*\n\s*try:\s*\n\s*self\._lse_buf\.append\("
+            r"_t_lse, _lse_pts\)",
+        )
+        self.assertIn("self._lse_buf.append(_t_lse, _lse_pts)", self.text)
+        # 结构约束：两个分支必须是同级兄弟，而不是 dir_lse 里嵌套 lse_spec
+        m_dir = re.search(r"\n(\t+)if self\.dir_lse_enable:", self.text)
+        m_spec = re.search(r"\n(\t+)if self\.lse_spec_enable:\s*\n\s*try:", self.text)
+        self.assertIsNotNone(m_dir, "未找到 dir_lse 累积分支")
+        self.assertIsNotNone(m_spec, "未找到 lse_spec 累积分支")
+        self.assertEqual(
+            m_dir.group(1), m_spec.group(1),
+            "lse_spec 累积被嵌进了 dir_lse 分支，dir_lse 关闭时 LSE 输入会为空",
+        )
 
     def test_inline_path_is_disabled_by_default(self):
         self.assertIn('~lse_inline_fallback", False', self.text)

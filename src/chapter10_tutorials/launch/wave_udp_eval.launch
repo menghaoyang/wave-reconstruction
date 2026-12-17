@@ -40,7 +40,7 @@
   <arg name="zc_probe_centers" default="" />
      <arg name="zc_smooth_window" default="3" />
      <arg name="zc_smooth_window_sec" default="0.0" />
-     <arg name="zc_extrema_interp_enable" default="false" />
+     <arg name="zc_extrema_interp_enable" default="true" />
 
   <arg name="foxglove_enable" default="false" />
 

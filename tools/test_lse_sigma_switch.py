@@ -56,10 +56,20 @@ class SigmaSwitchTests(unittest.TestCase):
         cls.samples = synth()
 
     def _run(self, sigma_enable):
+        # R6.22：本文件测的是 **σ 开关本身的成本**，必须排除新增的「σ_θ 降频
+        # 缓存」干扰（否则 sigma=on 的第二次调用会复用上轮 σ，让 off 不再更快）。
+        # 故每次调用前清缓存，并用 sigma_min_interval_sec=0 显式关闭降频。
+        # 降频本身的正确性由 test_caliber_accuracy_fixes 的
+        # `test_sigma_cache_reuses_within_interval` 覆盖。
+        import wave_reconstruction_method_lse_spec as _m
         best = None
         for _ in range(2):
+            _m._SIGMA_CACHE["t"] = -1e18
+            _m._SIGMA_CACHE["sigma"] = None
             t0 = time.perf_counter()
-            out = estimate_lse_spectrum(self.samples, sigma_enable=sigma_enable, **BASE)
+            out = estimate_lse_spectrum(
+                self.samples, sigma_enable=sigma_enable,
+                sigma_min_interval_sec=0.0, **BASE)
             dt = time.perf_counter() - t0
             if best is None or dt < best[0]:
                 best = (dt, out)

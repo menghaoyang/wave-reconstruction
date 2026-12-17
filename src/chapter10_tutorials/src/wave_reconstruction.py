@@ -23,6 +23,7 @@
 from typing import Optional, Tuple, Union
 from collections import deque
 from dataclasses import dataclass
+import copy
 import threading
 import time
 import math
@@ -31,7 +32,7 @@ import numpy as np
 import rospy
 import message_filters
 import sensor_msgs.point_cloud2 as pc2
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Float32, Float32MultiArray, MultiArrayDimension, String
 from visualization_msgs.msg import MarkerArray
 from wave_reconstruction_method_fft import (
@@ -42,6 +43,84 @@ from wave_reconstruction_method_fft import (
 )
 from wave_lse_buffer import LseFrameBuffer, lse_should_run
 from wave_grid_boxes import build_box_diag_payload, build_box_summary
+
+
+def pointcloud2_to_xyz(msg):
+	"""PointCloud2 → (N,3) float32（已剔除非有限值）；不支持时返回 None。
+
+	R6.14：改用 numpy 结构化 dtype 直接映射 ``msg.data``，替代
+	``pc2.read_points`` 的逐点 Python 解包。后者是本节点唯一的热点：
+	Livox 单帧约 1.9 万点、10 Hz 下 19 万点/秒，而 ``read_points`` 的吞吐
+	上限约 15 万点/秒，恰好吃掉一个核（实测进程 CPU 110%，而各口径计算
+	合计不足 10%）。
+
+	字段布局不受支持（非 float32 / 大端 / 行间有填充）时返回 None，
+	由调用方回退到旧路径，保证兼容性。
+	"""
+	try:
+		fields = {f.name: f for f in msg.fields}
+		fx, fy, fz = fields["x"], fields["y"], fields["z"]
+	except (AttributeError, KeyError):
+		return None
+	n = int(msg.width) * int(msg.height)
+	step = int(msg.point_step)
+	if n <= 0 or step <= 0 or not msg.data:
+		return np.zeros((0, 3), dtype=np.float32)
+	# 7 = PointField.FLOAT32；非 float32 或大端一律回退
+	if any(int(f.datatype) != 7 for f in (fx, fy, fz)) or bool(msg.is_bigendian):
+		return None
+	# organized 点云行间有填充时直接按结构体映射会错位
+	if int(msg.row_step) != step * int(msg.width) and int(msg.height) > 1:
+		return None
+	try:
+		dtype = np.dtype({
+			"names": ["x", "y", "z"],
+			"formats": ["<f4", "<f4", "<f4"],
+			"offsets": [int(fx.offset), int(fy.offset), int(fz.offset)],
+			"itemsize": step,
+		})
+		rec = np.frombuffer(msg.data, dtype=dtype, count=n)
+	except (TypeError, ValueError):
+		return None
+	pts = np.empty((n, 3), dtype=np.float32)
+	pts[:, 0] = rec["x"]
+	pts[:, 1] = rec["y"]
+	pts[:, 2] = rec["z"]
+	finite = np.isfinite(pts).all(axis=1)
+	if not finite.all():
+		pts = pts[finite]
+	return pts
+
+
+def xyz_to_pointcloud2(header, points):
+	"""(N,3) → PointCloud2（numpy 直接打包，比 create_cloud_xyz32 快 ~50×）。
+
+	R6.14：``sensor_msgs.point_cloud2.create_cloud_xyz32`` 对每个点做一次
+	Python ``struct.pack``，2 万点约 10~15 ms。本节点每帧要发布 4~7 路点云，
+	10 Hz 下即 120~140 万点/秒的 Python 序列化，实测占用 ~78% 单核 —— 是
+	整个节点真正的大头（各口径计算合计不足 10%）。
+
+	输出布局与 ``create_cloud_xyz32`` 一致：单行（height=1）、无填充
+	（point_step=12）、is_dense=True。
+	"""
+	arr = np.ascontiguousarray(points, dtype=np.float32).reshape(-1, 3)
+	msg = PointCloud2()
+	msg.header = header
+	msg.height = 1
+	msg.width = int(arr.shape[0])
+	msg.fields = [
+		PointField("x", 0, PointField.FLOAT32, 1),
+		PointField("y", 4, PointField.FLOAT32, 1),
+		PointField("z", 8, PointField.FLOAT32, 1),
+	]
+	msg.is_bigendian = False
+	msg.point_step = 12
+	msg.row_step = 12 * msg.width
+	# 与被替换的 create_cloud_xyz32 保持一致（它设的是 False）。语义上本节点的
+	# 点云已剔除非有限值，可设 True 提速下游，但不想在此改动下游行为。
+	msg.is_dense = False
+	msg.data = arr.tobytes()
+	return msg
 from wave_reconstruction_method_lse_spec import predict_lse_surface
 from wave_noise_shadow import (
 	NoiseShadowConfig,
@@ -61,7 +140,16 @@ from wave_reconstruction_preprocess import (
 	preprocess_points,
 	propagate_noise_labels,
 )
-from wave_pose_tf import PoseTfBridge, quaternion_to_rpy_deg
+from wave_pose_tf import (
+	ImuAttitudeEstimator,
+	PoseTfBridge,
+	_quat_conj,
+	_quat_mul,
+	fixed_tilt_matrix,
+	min_rotation_between,
+	quaternion_to_matrix3,
+	quaternion_to_rpy_deg,
+)
 from wave_reconstruction_publish import MessagePublisher
 from wave_reconstruction_method_sig import update_and_publish_significant_wave_height
 from wave_reconstruction_method_sig_local import update_and_publish_local_significant_wave_height
@@ -386,6 +474,17 @@ class LivoxWaveProcessor:
 		self.rot_compensate_enable = bool(rospy.get_param("~rot_compensate_enable", True))  # 是否启用姿态反补偿
 		self.rot_topic = str(rospy.get_param("~rot_topic", "/wave/rot_angles"))  # 姿态角度话题
 		self.rot_msg_type = str(rospy.get_param("~rot_msg_type", "auto")).strip().lower()  # auto/imu/float32multiarray
+		# 补偿矩阵口径：
+		#   tilt   - 历史口径：仅用 roll/pitch 欧拉角（要求 IMU 靠近水平安装）
+		#   sensor - 完整姿态：M = R_static · R_sensor(IMU)，与静态倾角无关地精确摆平
+		#            （IMU 与雷达同体、倾角较大时必须用这个）
+		self.rot_compensate_frame = str(rospy.get_param("~rot_compensate_frame", "tilt")).strip().lower()
+		# 姿态来源：auto(有 orientation 就用，否则互补滤波) / orientation / filter
+		self.imu_attitude_source = str(rospy.get_param("~imu_attitude_source", "auto")).strip().lower()
+		self.imu_attitude_kp = float(rospy.get_param("~imu_attitude_kp", 0.2))
+		self.imu_attitude_ki = float(rospy.get_param("~imu_attitude_ki", 0.0))
+		self.imu_attitude_accel_tolerance = float(rospy.get_param("~imu_attitude_accel_tolerance", 2.5))
+		self._imu_att_est: Optional[ImuAttitudeEstimator] = None
 		self.image_name_topic = str(rospy.get_param("~image_name_topic", "/wave/image_name"))  # 图片名话题
 		self.image_sync_enable = bool(rospy.get_param("~image_sync_enable", True))  # 兼容保留：A 段不再使用该开关参与同步
 		if self.image_sync_enable:
@@ -414,6 +513,22 @@ class LivoxWaveProcessor:
 		self.imu_zero_count = 0
 		self.imu_zero_accum = np.zeros(3, dtype=np.float64)
 		self.imu_zero_deg = np.zeros(3, dtype=np.float32)
+		# 零位四元数累加（sensor 口径需要四元数域的相对姿态，不能只靠欧拉角差值）：
+		# IMU 装在倾斜 60° 的 LiDAR 上，加速度计直接测到 −55.5° 倾角，
+		# 若直接用 q_cur（未减零位）构造补偿矩阵会把静态倾角重复补偿一次。
+		self.imu_zero_quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+		self.imu_zero_quat_accum = np.zeros(4, dtype=np.float64)
+		# 零位固化：先丢弃 imu_zero_warmup_samples 帧让 Mahony 收敛，
+		# 再取 imu_zero_init_samples 帧的中位数（对摇摆不敏感）。
+		self.imu_zero_warmup_samples = int(
+			rospy.get_param("~imu_zero_warmup_samples", 1200))
+		self._zero_ring = None
+		# 零位时的“上”方向（传感器系单位向量）：用来把 Mahony 的不可观测 yaw 漂移
+		# 从相对旋转里投影掉（见 _on_rot_imu 的 R_tilt 推导）。
+		self.imu_zero_up = None
+		self.imu_zero_up_accum = np.zeros(3, dtype=np.float64)
+		self.imu_zero_up_count = 0
+		self._level_delta = None
 		self.imu_zero_from_imu_only = bool(rospy.get_param("~imu_zero_from_imu_only", True))
 		# 垂荡补偿：对 A 段姿态补偿后的点云叠加 z 平移修正（默认关闭）
 		# 关闭时：不建积分器、不查杠杆臂 TF，heave_m 恒为 0，点云 z 不做任何平移
@@ -682,9 +797,11 @@ class LivoxWaveProcessor:
 		self.pcd_path = rospy.get_param("~pcd_path", "/tmp/livox_rotated.pcd")  # PCD 保存路径（默认路径名沿用历史）
 		self.save_period = float(rospy.get_param("~save_period", 1.0))  # 保存间隔
 		self.last_save_time = rospy.Time(0)
-		self.record_cloud_topic = str(rospy.get_param("~record_cloud_topic", "/livox/lidar_record_1hz"))
-		self.record_cloud_hz = float(rospy.get_param("~record_cloud_hz", 1.0))
-		self.last_record_cloud_pub_time = rospy.Time(0)
+		# 录 bag 用的干净点云话题：去 (0,0,0) 填充、未旋转、未裁剪，全速 10 Hz。
+		# 原 `/livox/lidar_record_1hz`（主循环转发）已取消：它受主循环帧率遮挡（实测 4.9 Hz）
+		# 且带零值填充。record_cloud_hz 仅保留为兼容占位，实际不再抽稀。
+		self.record_cloud_topic = str(rospy.get_param("~record_cloud_topic", "/livox/lidar_clean"))
+		self.record_cloud_hz = float(rospy.get_param("~record_cloud_hz", 10.0))
 		# 三段流水线：A(回调前处理) -> B(计算) -> C(I/O)
 		self.compute_worker_enable = bool(rospy.get_param("~fft_worker_enable", True))
 		# B 段保持单线程：zc_series/probe_series 无锁共享，多 worker 并发写入会使
@@ -720,14 +837,19 @@ class LivoxWaveProcessor:
 		self.pub_rotated = rospy.Publisher(
 			"/livox/lidar_rotated", PointCloud2, queue_size=1
 		)
-		self.pub_xfiltered = rospy.Publisher(
-			"/livox/lidar_xfiltered", PointCloud2, queue_size=1
-		)
-		self.pub_record_cloud = rospy.Publisher(
+		# 全速“干净原始点云”（去 (0,0,0) 填充、未旋转、未裁剪），供录 bag 与离线复算。
+		# 在本回调里直接发，不经主循环队列 ⇒ 保 10 Hz，不受主循环帧率遮挡。
+		self.pub_clean = rospy.Publisher(
 			self.record_cloud_topic, PointCloud2, queue_size=1
 		)
+		# /livox/lidar_xfiltered：原始坐标下 x/y 过滤后、旋转前。
+		# 与 /livox/lidar_rotated 点数完全相同（仅差一个固定旋转），
+		# 纯诊断用途，默认关闭以精简链路。
+		self.publish_xfiltered = bool(rospy.get_param("~publish_xfiltered", False))
+		self.pub_xfiltered = rospy.Publisher(
+			"/livox/lidar_xfiltered", PointCloud2, queue_size=1
+		) if self.publish_xfiltered else None
 		# /livox/lidar_rotated:  x 过滤后再固定旋转的点云（单位 m），用于下游显示/对比
-		# /livox/lidar_xfiltered: 原始坐标下 x 过滤后、旋转前的点云（单位 m），用于诊断 x_min 边界
 		self.publish_source_best_cloud = bool(rospy.get_param("~publish_source_best_cloud", False))
 		self.pub_source_best_cloud = rospy.Publisher(
 			"/wave/source_best_cloud", PointCloud2, queue_size=1
@@ -857,6 +979,12 @@ class LivoxWaveProcessor:
 		self.sig_probe_mode = str(rospy.get_param("~sig_probe_mode", "voxel"))  # 探针构造方式
 		self.sig_voxel_size = float(rospy.get_param("~sig_voxel_size", 1.0))  # 体素边长
 		self.sig_max_probes = int(rospy.get_param("~sig_max_probes", 1200))  # 最大探针数
+		# SIG 幅值窗口的逐帧随机降采样上限（0 = 不降采样）。
+		# 300 帧×24000 点 = 720 万点全排序是 SIG 的主要开销（实测 479 ms/帧）；
+		# 随机降到 200 点/帧后仅 3 ms，且无偏（实测偏差 ≤0.8%）。
+		# ⚠不可用“逐帧分位数再加权平均”代替：q→1 处不成立，实测偏差 −13%~−21%。
+		self.sig_max_samples_per_frame = max(
+			0, int(rospy.get_param("~sig_max_samples_per_frame", 200)))
 		self.sig_publish_period = float(rospy.get_param("~sig_publish_period", 1.0))  # SIG 发布节流周期
 		self.sig_local_enable = bool(rospy.get_param("~sig_local_enable", True))
 		self.sig_local_n_bands = int(rospy.get_param("~sig_local_n_bands", 3))
@@ -968,9 +1096,23 @@ class LivoxWaveProcessor:
 			self.zc_probe_radii = [2.0]
 		# 全域探针网格（零上跨/测向/集合谱共用）
 		self.zc_probe_grid_nx = int(rospy.get_param("~zc_probe_grid_nx", 7))
-		# R5.11: 固定栅格模式（盒心固定于偶数米，按点云自动增删盒）
-		self.zc_box_grid_enable = bool(rospy.get_param("~zc_box_grid_enable", False))
+		# R5.11/R5.12: 固定栅格模式（默认开启）。盒心 = origin + (i+0.5)*step，
+		# 由几何先验给定，与点云内容无关；区域只决定哪些盒被启用，不引起盒心漂移。
+		# 现场口径：x∈[0,100] m、y∈[-50,50] m、1×1 m 栅格 ⇒ 10000 个格心。
+		self.zc_box_grid_enable = bool(rospy.get_param("~zc_box_grid_enable", True))
 		self.zc_box_p_max = float(rospy.get_param("~zc_box_p_max", 0.5))
+		self.zc_box_step_m = float(rospy.get_param("~zc_box_step_m", 1.0))
+		self.zc_box_origin_x = float(rospy.get_param("~zc_box_origin_x", 0.0))
+		self.zc_box_origin_y = float(rospy.get_param("~zc_box_origin_y", -50.0))
+		self.zc_box_x_min = float(rospy.get_param("~zc_box_x_min", 0.0))
+		self.zc_box_x_max = float(rospy.get_param("~zc_box_x_max", 100.0))
+		self.zc_box_y_min = float(rospy.get_param("~zc_box_y_min", -50.0))
+		self.zc_box_y_max = float(rospy.get_param("~zc_box_y_max", 50.0))
+		self.zc_box_decim_sec = max(0.0, float(rospy.get_param("~zc_box_decim_sec", 1.0)))
+		# 下游测向与逐探针循环是 O(n²)；0 = 不限制（现场要求不设上限）
+		self.zc_box_max_probes = max(0, int(rospy.get_param("~zc_box_max_probes", 0)))
+		# 连续空帧注销：把跟踪集收敛到“实际有点的格”，否则万格栅格会拖垮主循环
+		self.zc_box_drop_after = max(0, int(rospy.get_param("~zc_box_drop_after", 200)))
 		self.zc_probe_grid_ny = int(rospy.get_param("~zc_probe_grid_ny", 7))
 		# 探针分区方式：grid=1.5m 半径圆盒（R2.10 口径，默认）；kdtree=矩形盒等count切分
 		# （R3.1 引入；因时域基线 −23% 嫌疑之一已按指示停用，代码保留供 A-B）
@@ -1001,7 +1143,14 @@ class LivoxWaveProcessor:
 		self.zc_max_period = float(rospy.get_param("~zc_max_period", 20.0))  # 最大周期
 		self.zc_smooth_window = int(rospy.get_param("~zc_smooth_window", 3))  # 序列平滑窗口
 		self.zc_smooth_window_sec = float(rospy.get_param("~zc_smooth_window_sec", 0.0))
-		self.zc_extrema_interp_enable = bool(rospy.get_param("~zc_extrema_interp_enable", False))
+		self.zc_max_period = float(rospy.get_param("~zc_max_period", 25.0))  # 最大周期
+		self.zc_extrema_interp_enable = bool(rospy.get_param("~zc_extrema_interp_enable", True))
+		# R6.13：中值窗周期守卫。>0 时先用未滤波序列估零上跨周期 T，
+		# 若中值窗全支撑 (win-1)*dt 超过 frac*T 则收缩窗口（可为 0 = 关闭）。
+		# 实测 h05L（Δt=0.706 s, Tp=8.03 s）的 3 点中值让 ZC H1/3 低估 26%，
+		# 开守卫(0.10)后回落到 ~-5%。0 = 保持旧行为。
+		self.zc_smooth_max_support_frac = max(
+			0.0, float(rospy.get_param("~zc_smooth_max_support_frac", 0.10)))
 		self.zc_tp_mean_coeff = float(rospy.get_param("~zc_tp_mean_coeff", 1.2))  # Tp = 平均零上跨周期 * 系数
 		self.zc_min_waves = int(rospy.get_param("~zc_min_waves", 20))  # 发布前最小有效波数
 		self.zc_min_waves_adaptive = bool(rospy.get_param("~zc_min_waves_adaptive", True))  # 是否按海况自适应最小波数
@@ -1016,8 +1165,24 @@ class LivoxWaveProcessor:
 		self.zc_h_upper_env_blend_severe = float(rospy.get_param("~zc_h_upper_env_blend_severe", 0.85))
 		self.zc_use_all_frames = bool(rospy.get_param("~zc_use_all_frames", True))  # 是否用所有帧
 		self.zc_publish_period = float(rospy.get_param("~zc_publish_period", 1.0))  # ZC 发布节流周期
+		# ZC **计算**节流周期(s)。ZC 的 H1/3/Tp 均基于 300 s 窗，按分析帧率
+		# (≈3 Hz) 重算是纯浪费：实测单次 200~300 ms，占单核 60~90%，是本节点
+		# 最大的 CPU 热点。发布到期时会强制刷新，故不影响发布数据的鲜度。
+		# 0 = 每个分析帧都算（旧行为）。
+		self.zc_update_period = max(
+			0.0, float(rospy.get_param("~zc_update_period", 1.0)))
+		# 分析（stage B）频率上限 Hz。0 = 不限制（旧行为，会被 10 Hz 输入灌满）。
+		self.analysis_max_hz = max(
+			0.0, float(rospy.get_param("~analysis_max_hz", 1.0)))
+		self._last_analysis_stamp = 0.0
 		self.zc_probe_dir_enable = bool(rospy.get_param("~zc_probe_dir_enable", True))  # 探针阵列测向开关
 		self.zc_probe_dir_period = float(rospy.get_param("~zc_probe_dir_period", 5.0))  # 测向重估周期(s)
+		# 探针阵列测向的质量门限：与 1 m 级基线一起给出时，互相关峰很浅（实测 0.21~0.36），
+		# 原硬编码 min_corr=0.25 会把一半以上的时次判为无解。暴露为参数便于现场调。
+		self.zc_probe_dir_min_corr = float(
+			rospy.get_param("~zc_probe_dir_min_corr", 0.15))
+		self.zc_probe_dir_min_span_sec = float(
+			rospy.get_param("~zc_probe_dir_min_span_sec", 90.0))
 		# 梯度帧浪向扫描：结构张量跨帧累加（300s 窗），快照类对照方法
 		self.grad_dir_enable = bool(rospy.get_param("~grad_dir_enable", True))
 		self.grad_dir_window_sec = float(rospy.get_param("~grad_dir_window_sec", 300.0))
@@ -1026,8 +1191,22 @@ class LivoxWaveProcessor:
 		# R2.10 离线验证：9m 域 45° 真值误差 ≤0.02°（在线网格法冻结 0~1°）
 		self.grad_dir_use_raw = bool(rospy.get_param("~grad_dir_use_raw", True))
 		self.grad_dir_nb_radius = float(rospy.get_param("~grad_dir_nb_radius", 1.5))
+		# 原始点云张量的最大参与点数：等间隔降采样，防止逐点邻域拟合在
+		# 2 万点级点云上耗时/占存失控（0 = 不限制）
+		self.grad_dir_max_points = int(rospy.get_param("~grad_dir_max_points", 2000))
+		# 每点参与平面拟合的邻居数上限（防止高密度点云下逐点 lstsq 耗时失控）
+		self.grad_dir_max_neighbors = int(rospy.get_param("~grad_dir_max_neighbors", 64))
+		# 张量**计算**的最小间隔(s)。0 = 每帧都算（旧行为）。
+		# 实测 _gradient_structure_tensor_raw 单帧 63~81 ms（500 点 / 64 邻居 /
+		# r=1.5 m），10 Hz 下即占 65~80% 单核，是本节点最大的 CPU 热点。
+		# 该张量按 grad_dir_window_sec(300 s) 跨帧累加后取主方向，2 Hz 也有
+		# 600 帧参与累加，统计上与 10 Hz 无差别，故默认降到 2 Hz。
+		# 注意与 grad_dir_period 区别：后者只管**发布**节流，不省计算。
+		self.grad_dir_min_interval_sec = max(
+			0.0, float(rospy.get_param("~grad_dir_min_interval_sec", 0.0)))
 		self.grad_dir_history = deque()
 		self.last_grad_dir_pub_time = None
+		self._last_grad_tensor_time = None
 		# 全域探针网格集合谱：铺满拟合域的 nx×ny 探针 → 集合波浪谱 → Hm0/Tp
 		self.probe_grid_enable = bool(rospy.get_param("~probe_grid_enable", True))
 		self.probe_grid_nx = int(rospy.get_param("~probe_grid_nx", 7))
@@ -1051,6 +1230,12 @@ class LivoxWaveProcessor:
 		self.probe_grid_spec_window = str(rospy.get_param("~probe_grid_spec_window", "hann"))
 		# 正弦多锥度个数：>1 仅在 level_mode=spectral 时值得启用
 		self.probe_grid_spec_tapers = int(rospy.get_param("~probe_grid_spec_tapers", 1))
+		# R5.3 集合谱段长（秒）。此前是函数默认 seg_sec=295.0 的**硬编码**，
+		# 而硬门 seg_min=0.70×seg_sec（206.5 s）是探针序列出谱的必要条件：
+		# 跨度不足就整链放弃谱（仅出 Hm0），rosparam 也关不掉。现暴露为参数：
+		#   0.0 → 用 zc_window_sec（现场 300 s ⇒ seg_min 210 s）
+		#   >0  → 直接指定（探针覆盖不稳时应下调，否则永远出不了谱）
+		self.probe_grid_seg_sec = float(rospy.get_param("~probe_grid_seg_sec", 0.0))
 		self.probe_grid_state = {}
 		self.pub_params_zc = rospy.Publisher(
 			"/wave/params_zc", Float32MultiArray, queue_size=1
@@ -1122,18 +1307,136 @@ class LivoxWaveProcessor:
 		self.lse_spec_band_halfwidth = float(rospy.get_param("~lse_spec_band_halfwidth", 1.35))
 		self.lse_spec_band_adaptive = bool(rospy.get_param("~lse_spec_band_adaptive", True))
 		self.lse_spec_sigma_enable = bool(rospy.get_param("~lse_spec_sigma_enable", True))
-		self.lse_spec_scan_step_deg = float(rospy.get_param("~lse_spec_scan_step_deg", 3.0))
+		self.lse_spec_scan_step_deg = float(rospy.get_param("~lse_spec_scan_step_deg", 6.0))
 		self.lse_spec_golden_tol_deg = float(rospy.get_param("~lse_spec_golden_tol_deg", 0.1))
+		# R6.22：第二遍角度细化的参数（替代串行黄金分割）。原 _golden 在**全量行**
+		# 上串行跑 ~13 次 lstsq（实测 1.8 s），改后在 th0±halfwidth 内铺
+		# (2*halfwidth/step+1)≈21 个点并行求 RSS + 抛物线插值：
+		#   步长 0.15° ⇒ 插值精度 ~0.02°，优于原 tol=0.1°；
+		#   21 点/4 线程 ≈ 6 轮等效 vs 13 次串行 ⇒ 约 2× 加速；
+		#   仍用全量行（不回退降采样），保持 R3.8 的精度约定。
+		# 最低点落到细网格端点时自动回退黄金分割（防粗扫偏差过大）。
+		self.lse_spec_fine_scan_halfwidth_deg = float(
+			rospy.get_param("~lse_spec_fine_scan_halfwidth_deg", 1.5))
+		self.lse_spec_fine_scan_step_deg = float(
+			rospy.get_param("~lse_spec_fine_scan_step_deg", 0.30))
+		# R6.22：σ_θ 降频。它只是不确定度诊断量，而跨窗 bootstrap 占单次估计
+		# 的 66%（实测 13.73 s 中 9.1 s）。按本间隔复用上轮值；0 = 每次都算。
+		# ⚠ 当前 launch 的 lse_spec_sigma_enable=false，σ 自举本就不跑，
+		#   故本参数只在打开 sigma_enable 时才起作用。
+		self.lse_spec_sigma_min_interval_sec = float(
+			rospy.get_param("~lse_spec_sigma_min_interval_sec", 60.0))
+		# LSE 加速：粗扫并行线程数（lstsq 的 BLAS 释放 GIL）与跨轮方向缓存
+		self.lse_spec_scan_threads = int(rospy.get_param("~lse_spec_scan_threads", 4))
+		self.lse_spec_dir_cache_enable = bool(
+			rospy.get_param("~lse_spec_dir_cache_enable", True))
+		# 单 Tp 口径：跳过 LSE 谱的双带/自适应带计算，只保留全带 argmax
+		self.lse_spec_single_tp = bool(rospy.get_param("~lse_spec_single_tp", False))
+		# LSE Hm0 能量口径：variance（默认，m0=var(z)−rss/n）/ spec（旧：Σ(a²+b²)/2）
+		self.lse_spec_hm0_level_mode = str(
+			rospy.get_param("~lse_spec_hm0_level_mode", "variance"))
+		# R6.15：LSE 静海 Hm0 崩溃修复 —— 能量口径不再用「空间×时间池方差」，
+		# 改为「按 (x,y) 分格后各格**时间**方差的中位数」，分格边长由此控制。
+		# 池方差会把静态空间面（残余倾斜/安装角误差，实测整帧 z_std≈0.24 m，
+		# 是真波 σ 的 4.5 倍）当波方差算进去，静海时直接顶成 +400%。
+		# 0 = 退回旧的池方差口径（仅用于 A/B 对照）。
+		self.lse_spec_static_remove_cell_m = float(
+			rospy.get_param("~lse_spec_static_remove_cell_m", 1.0))
+		# R6.16：静态面是否也从**拟合输入**中除去。分离实验：只倾斜 1° 时 Tp 从
+		# 16 s 掉到 2.72 s、θ 从 45° 漂到 137°，而 m0 比值仍 0.98 —— Tp/θ 崩溃
+		# 是“静态面进了拟合”，不是能量口径的问题。
+		self.lse_spec_static_remove_for_fit = bool(
+			rospy.get_param("~lse_spec_static_remove_for_fit", True))
+		# R6.16：扣除单点激光测距噪声方差。LSE 只保留 ~14 个单点/帧（未做空间平均），
+		# 而探针 4σ 先对每格数十~数百点求均值 —— 静海时噪声在 LSE m0 里占 2/3。
+		self.lse_spec_point_noise_remove = bool(
+			rospy.get_param("~lse_spec_point_noise_remove", True))
+		# R6.16：Stage-B 频率网格上限。LSE 靠空间相位分辨频率，视场 42 m 时
+		# Δf 可分辨 ≈0.19 Hz，而 df=1/300=0.0033 使设计矩阵列近共线（cond~8e15）。
+		# 实测：不封顶时无噪无倾斜的理想数据 Tp 也会崩成 3.87 s；nf=60 时 16.16 s。
+		self.lse_spec_nf_max = int(rospy.get_param("~lse_spec_nf_max", 60))
+		# R6.19：谱峰贴带边时不发布 Tp（高频边→2.0 s、低频边→33.3 s，均为
+		# “没找到真峰”的无信息输出）。tp_edge_bins 是两端各多少 bin 算贴边。
+		self.lse_spec_tp_edge_gate = bool(
+			rospy.get_param("~lse_spec_tp_edge_gate", True))
+		self.lse_spec_tp_edge_bins = max(
+			1, int(rospy.get_param("~lse_spec_tp_edge_bins", 2)))
+		# R6.31：LSE Tp 的**波陡门控**。实测 300 s 窗下仅靠 tp_edge_gate 时，
+		# 有值 Tp 中 19.4% 物理不成立（波陡 S=2πH/(gT²) 超出 [1/3000, 1/7]，
+		# 如 Hs=0.215 m / Tp=21.8 s ⇒ S=1/3442）；加本门控后剩余不成立 = 0%
+		# （覆盖率 62.1% → 50.0%，去掉 10 685 个错值）。
+		# 同时实测证明 `rss_norm` **不能**当判据：成立 vs 不成立的 rss_norm
+		# 中位仅差 1.08×、75.8% 重叠，任何阈值都大量误杀。原因见 R6.20——
+		# `rss≈0` 是窄带海面 + 96 参数模型的**正常现象**，不是病态指纹。
+		self.lse_spec_tp_steep_gate = bool(
+			rospy.get_param("~lse_spec_tp_steep_gate", True))
+		# R6.34：LSE 方向扫描/输出是否是 **0~360°**（True，默认）还是 0~180°（False）。
+		# 旧行为（180）纯属**代码限制**：深水色散 k=ω²/g 非线性，θ 与 θ+180° 不会
+		# 在多频上同时匹配，RSS 面本身可分辨（实测：真值 45° ⇒ RSS 最小在 45°，
+		# 反向 RSS 是最小值的 340 倍）。放开后 dir_lse 成为**独立的 360° 源**，
+		# 不再依赖不可靠的 probe 去消歧。
+		# 语义：输出即传播方向 —— 迎浪（波从船首 +X 来）= 180°，随浪 = 0°。
+		# 置 False 可一键回归旧行为做 A/B。
+		self.lse_spec_dir_full_circle = bool(
+			rospy.get_param("~lse_spec_dir_full_circle", True))
+		# R6.34：同帧 A/B 对照。开启后在**同一 snap** 上再跑一次相反模式，
+		# 结果发到 `/wave/lse_spectrum_ab`，供 CSV 记 `lse_dir_ab_deg`。
+		# 这是唯一能做到「同帧、同输入、只差模式」的严格对比方式：
+		#   · 离线回放 bag 无法复现在线绝对值（`/livox/lidar_clean` 是**未 tilt、
+		#     未 IMU 补偿**的原始点云，而在线 LSE 用的是补偿后点云）；
+		#   · 两次不同时间的真机会话又不能排除海况变化。
+		# 代价：单次 LSE 时间翻倍。**仅验证用，默认关**。
+		self.lse_spec_dir_ab_enable = bool(
+			rospy.get_param("~lse_spec_dir_ab_enable", False))
+		# R6.20：方向（Stage-A）层限行（<=0 关闭，**默认关闭**）。方向层未知量只有
+		# 2×48=96 个，而 `_design` 的 lstsq 是 O(N·p²)；`_blocks_mean` 保留整帧，
+		# 所以 dir 层行数 = 帧数 × 每帧点数，随 rows_total 线性膨胀（474 点/帧时
+		# 方向层占单次 LSE 的 99.4%）。
+		# ❗但静海 + 静态斜面下 θ 的 RSS 面近乎平坦，任何子采样都会让 θ 乱跳
+		# （47.8→175.5→33.9°），实测现场 x 向残余斜率 3.77° ⇒ 勿在静海部署。
+		# 仅作 A/B 开关保留。
+		self.lse_spec_dir_max_rows = int(
+			rospy.get_param("~lse_spec_dir_max_rows", 0))
 		self._last_lse_spec_time = None
 		# R5.9：LSE 专用帧缓冲 + 工作线程（帧回调只 append，估计不在回调里）
+		# 真实 Livox 单帧可达 2.4 万点：LSE 必须逐帧抽稀，否则缓存在行数上限下
+		# 退化为单帧（span 恒 0 ⇒ LSE/dir_lse 永不收敛）。
+		# 抽稀口径改为空间密度：每帧在 xy 包围盒面积上保留 lse_points_per_m2 个点
+		# （默认 10 点/m²），再用 lse_max_points_per_frame 封顶。
+		# 封顶必须存在：单帧覆盖 ~100×100 m 时 10 点/m² 意味着 10 万点，而单帧原生
+		# 只有 2.4 万点，不封顶则抽稀退化为“不抽稀”，时间窗又会被行数上限压成单帧。
+		self.lse_points_per_m2 = max(0.0, float(rospy.get_param("~lse_points_per_m2", 1.0)))
+		self.lse_max_points_per_frame = max(
+			0, int(rospy.get_param("~lse_max_points_per_frame", 1200)))
+		# 总行数预算（真正的约束来源）。现场实测同一实现的单次耗时：
+		# 1.1 万行 6.8 s / 2.4 万行 31 s / 3.9 万行 45.8 s——每行成本随行数上浮，
+		# 不能只卡“每帧点数”。故先卡总行数，再由 keep_sec/decim 推出的帧数上限
+		# 反推每帧点数；否则 LSE 线程被单次估计长期占用，/wave/lse_spectrum 饿死。
+		# 0 = 不限制（不推荐）。
+		self.lse_max_rows_total = max(0, int(rospy.get_param("~lse_max_rows_total", 50000)))
+		# 兼容旧参数：显式给 lse_points_per_frame 时以它为准（0 = 用密度口径）
+		self.lse_points_per_frame = max(0, int(rospy.get_param("~lse_points_per_frame", 0)))
+		self._lse_target_log_t = 0.0
+		self._lse_keep_sec = max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0
+		self._lse_decim_sec = (
+			(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0)
+		self._lse_max_frames = max(16, int(self._lse_keep_sec / max(self._lse_decim_sec, 0.05)) + 8)
+		# 行数上限只作内存兑底，不得与帧数上限打架（至少容纳一整个窗口）
+		self._lse_row_cap = max(
+			int(self._dir_lse_buf_max),
+			max(1, self._lse_points_budget()) * self._lse_max_frames * 2)
 		self._lse_buf = LseFrameBuffer(
-			keep_sec=max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0,
-			max_rows=self._dir_lse_buf_max,
-			decim_sec=(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0)
+			keep_sec=self._lse_keep_sec,
+			max_rows=self._lse_row_cap,
+			decim_sec=self._lse_decim_sec,
+			max_frames=self._lse_max_frames,
+			min_frames=16)
 		self._noise_shadow_buf = LseFrameBuffer(
-			keep_sec=max(float(self.lse_spec_win_sec), float(self.dir_lse_window_sec)) + 10.0,
-			max_rows=self._dir_lse_buf_max,
-			decim_sec=(1.0 / float(self.lse_spec_dir_decim_hz)) if self.lse_spec_dir_decim_hz > 0 else 0.0
+			keep_sec=self._lse_keep_sec,
+			max_rows=self._lse_row_cap,
+			decim_sec=self._lse_decim_sec,
+			max_frames=self._lse_max_frames,
+			min_frames=16
 		) if self.noise_shadow_enable else None
 		self._noise_model_lock = threading.Lock()
 		self._noise_shadow_buffer_lock = threading.Lock()
@@ -1152,7 +1455,15 @@ class LivoxWaveProcessor:
 		)
 		self.pub_lse_spectrum_shadow = rospy.Publisher(
 			"/wave/lse_spectrum_shadow", Float32MultiArray, queue_size=1
-		) if self.noise_shadow_enable else None
+		)
+		# R6.34：同帧 A/B 对照输出（`lse_spec_dir_ab_enable` 时才有值）。
+		# 字段顺序与 `/wave/lse_spectrum` 前 6 位一致：
+		# [dir_deg, sigma_deg, hm0_m, tp_s, tm01_s, rss_norm]
+		# ⚠️ 不能挂 `if self.noise_shadow_enable` —— 那是噪声模型 shadow 的开关，
+		#    与本对照无关（曾因此 publisher 恒为 None，A/B 日志报 NoneType.publish）。
+		self.pub_lse_spectrum_ab = rospy.Publisher(
+			"/wave/lse_spectrum_ab", Float32MultiArray, queue_size=1
+		)
 		self.pub_noise_shadow_diag = rospy.Publisher(
 			"/wave/noise_shadow_diag", Float32MultiArray, queue_size=10
 		) if self.noise_shadow_enable else None
@@ -1301,6 +1612,8 @@ class LivoxWaveProcessor:
 		self.last_sig_pub_time = rospy.Time(0)
 		self.last_sig_local_param_time = rospy.Time(0)
 		self.last_zc_pub_time = rospy.Time(0)
+		self.last_zc_update_time = rospy.Time(0)
+		self._zc_last_ht = None
 		# SIG Hs 时序缓冲（用于 rFFT 推断 Tp）
 		self._sig_hs_time_buf: deque = deque(maxlen=9000)   # ~600s @ 15Hz
 		self._tp_sig_min_span_s: float = float(rospy.get_param("~tp_sig_min_span_s", 60.0))
@@ -1335,6 +1648,43 @@ class LivoxWaveProcessor:
 		# Hs 噪点可疑时的最小有效点数门限：stage_b_n < 此值时认为 Hs 由噪点驱动
 		self.hs_noise_suspect_min_points = int(rospy.get_param("~hs_noise_suspect_min_points", 50))
 		self.udp_dir_max_step_deg = float(rospy.get_param("~udp_dir_max_step_deg",  5.0))
+		# R6.33：浪向融合的**离群门限**（°）。偏离「上一次发送值」超过此角度的
+		# 口径不参与中位数。默认 45°：浪向不可能在 1 s 内真的转 45° 以上。
+		# <=0 关闭（退回旧的全量中位，**不建议**，现场实测会随 probe 噪声乱漂）。
+		self.udp_dir_gate_deg = abs(float(rospy.get_param("~udp_dir_gate_deg", 45.0)))
+		# 方向链路诊断日志（1 Hz 打印三路口径/融合/限速全过程），默认关闭。
+		self.udp_dir_debug = bool(rospy.get_param("~udp_dir_debug", False))
+		# ── R6.26：UDP 波高/浪向改为**多口径融合** ────────────────────
+		# 旧行为的问题：
+		#   · Hs 只取 snap.hs_sig（时域 SIG 单一口径）；
+		#   · dir 只取 snap.dir_deg = last_fft_direction_deg，而它绑在 FFT 网格
+		#     重构路径上（analyze_grid_enable 默认 False）⇒ 永不更新 ⇒ 恒发 000。
+		# 新行为：
+		#   · Hs = 5 个波高口径（时域 4σ / 时域 SIG / 上跨零点 Hm0 / 探针谱 Hm0 /
+		#     LSE Hm0）的**中位数**——比均值稳健，不被单一口径跳变带偏；
+		#   · dir = 3 个浪向口径（lse / probe / grad）的**圆形中位数**，
+		#     统一转成「来源方向」：**迎浪 = 180°，随浪 = 0°**。
+		# 缓存由本节点订阅自己的输出话题填充（与既有 _cb_hs_ts_ref 同一模式），
+		# 因此各口径在什么线程/什么周期算出都不影响这里。
+		self._cal_hs_cache: dict = {}
+		self._cal_dir_cache: dict = {}
+		self.udp_caliber_fresh_sec = float(
+			rospy.get_param("~udp_caliber_fresh_sec", 60.0))
+		self.udp_hs_fuse = str(rospy.get_param("~udp_hs_fuse", "median")).strip().lower()
+		self.udp_dir_fuse = str(rospy.get_param("~udp_dir_fuse", "median")).strip().lower()
+		for _key, _topic, _idx, _dst in (
+			("hs_4sigma", "/wave/params_hs_ts",      0, "hs"),
+			("hs_tdsig",  "/wave/params_hs_tdsig",   0, "hs"),
+			("hs_zc",     "/wave/params_zc",         2, "hs"),
+			("hs_pg",     "/wave/probe_grid_params", 0, "hs"),
+			("hs_lse",    "/wave/lse_spectrum",      2, "hs"),
+			("dir_lse",   "/wave/lse_spectrum",      0, "dir"),
+			("dir_probe", "/wave/probe_dir",         0, "dir"),
+			("dir_grad",  "/wave/grad_dir",          0, "dir"),
+		):
+			rospy.Subscriber(
+				_topic, Float32MultiArray,
+				self._make_caliber_cb(_key, _idx, _dst), queue_size=1)
 		self.last_udp_send_time = rospy.Time(0)
 		self.last_udp_tp_s: float = float("nan")
 		self.last_udp_hs_m: float = float("nan")
@@ -1343,7 +1693,10 @@ class LivoxWaveProcessor:
 		self.pub_wave_udp = rospy.Publisher(
 			"/wave/params_udp", Float32MultiArray, queue_size=1
 		)
-		# /wave/params_udp: [tp_s, hs_m, dir_deg] — 与 UDP 数据包同源同值，供 PlotJuggler 订阅
+		# /wave/params_udp: [tp_s, hs_m, dir_deg, send_ok] — 与 UDP 数据包同源同值，
+	# 供 PlotJuggler 订阅；R6.32 追加第 4 字段 `send_ok`（1.0=UDP 实际发送成功、
+	# 0.0=发送失败/未发），使 `wave_estimators_csv` 能把「真正发出去的 3 个数」
+	# 单独落盘并可区分失败重试。前三字段索引不变，已有订阅者零影响。
 		# 数据落盘：点云 bag + 重建指标 csv
 		record_enable = bool(rospy.get_param("~record_enable", True))
 		record_save_bag = bool(rospy.get_param("~record_save_bag", True))
@@ -1354,13 +1707,20 @@ class LivoxWaveProcessor:
 		record_bag_external = bool(rospy.get_param("~record_bag_external", True))
 		record_bag_lz4 = bool(rospy.get_param("~record_bag_lz4", True))
 		record_bag_split_enable = bool(rospy.get_param("~record_bag_split_enable", True))
-		record_bag_split_duration = int(rospy.get_param("~record_bag_split_duration", 600))
+		# 2TB 数据盘：切片由 10 min 放宽到 30 min，减少碎片与文件数
+		record_bag_split_duration = int(rospy.get_param("~record_bag_split_duration", 1800))
 		record_csv_queue_size = int(rospy.get_param("~record_csv_queue_size", 2048))
 		record_csv_flush_interval = float(rospy.get_param("~record_csv_flush_interval", 0.2))
 		record_csv_flush_count = int(rospy.get_param("~record_csv_flush_count", 20))
 		record_session_subdir_enable = bool(rospy.get_param("~record_session_subdir_enable", True))
 		record_session_keep_count = int(rospy.get_param("~record_session_keep_count", 0))
-		record_session_keep_days = float(rospy.get_param("~record_session_keep_days", 60.0))
+		record_session_keep_days = float(rospy.get_param("~record_session_keep_days", 365.0))
+		record_bag_keep_days = float(rospy.get_param("~record_bag_keep_days", 30.0))
+		record_bag_free_target_gb = float(rospy.get_param("~record_bag_free_target_gb", 100.0))
+		record_csv_keep_days = float(rospy.get_param("~record_csv_keep_days", 30.0))
+		# R6.35：落盘时间分片时长（秒）。csv / bag 都按此另起新文件，
+		# 目录按段的日期分。默认 3600 s = 60 min。
+		record_segment_sec = float(rospy.get_param("~record_segment_sec", 3600.0))
 		self.recorder = ReconstructionDataRecorder(
 			record_enable,
 			record_bag_path,
@@ -1378,10 +1738,18 @@ class LivoxWaveProcessor:
 			session_subdir_enable=record_session_subdir_enable,
 			session_keep_count=record_session_keep_count,
 			session_keep_days=record_session_keep_days,
+			session_tag=str(rospy.get_param("~session_tag", "") or ""),
+			segment_sec=record_segment_sec,
+			bag_keep_days=record_bag_keep_days,
+			bag_free_target_gb=record_bag_free_target_gb,
+			csv_keep_days=record_csv_keep_days,
 		)
-		self._start_pipeline_workers()
-		rospy.on_shutdown(self._on_shutdown)
-
+			# ⚠ R6.26：`_start_pipeline_workers()` **必须放在本方法最后**。
+			# 它启动的 stage_c 线程会在首轮就调用 `_publish_imu_check()` 等方法，
+			# 若在此之前属性（imu_check_enable / _imu_chk_lock / pub_imu_check）
+			# 尚未定义，线程会抛 AttributeError 并**静默死亡** ——
+			# 现象是 /wave/params_udp 与 /wave/imu_check 双双无输出而节点看似正常。
+			# 历史上就因为把它放在这里而踩过一次，已移至方法末尾。
 		# ==========================
 		# 订阅器与同步策略
 		# ==========================
@@ -1411,10 +1779,53 @@ class LivoxWaveProcessor:
 			self.sub_image_name = rospy.Subscriber(
 				self.image_name_topic, String, self._on_image_name, queue_size=1
 			)
+		# ── R6.26：/wit/imu 交叉校验（设计意图：补偿用 /livox/imu，用 /wit/imu 校核）
+		# 背景：此前 /wit/imu **从未被订阅**，「校验」只是设计意图、没有实现。
+		#
+		# 关键约束（现场实测）：两路 IMU **安装姿态完全不同**——
+		#   /livox/imu  pitch 中位 ≈ 55.6°（装在 56° 倾斜支架上）
+		#   /wit/imu    pitch 中位 ≈  0.6°（独立水平安装）
+		# 因此**不能比绝对角**，只能比「去均值后的波动」：若两路都在测同一条船的
+		# 同一运动，则 (livex − livex_mean) 与 (wit − wit_mean) 应当一致；偏差过大
+		# 说明某一路 IMU 零偏漂移、安装松动或数据链路异常。
+		self.imu_check_enable = bool(rospy.get_param("~imu_check_enable", True))
+		self.imu_check_topic = str(rospy.get_param("~imu_check_topic", "/wit/imu"))
+		self.imu_check_window = max(8, int(rospy.get_param("~imu_check_window", 300)))
+		self.imu_check_tol_deg = float(rospy.get_param("~imu_check_tol_deg", 2.0))
+		self._imu_chk_lock = threading.Lock()
+		self._wit_att_est: Optional[ImuAttitudeEstimator] = None
+		self._wit_rpy: Optional[np.ndarray] = None
+		self._wit_recv_t: float = 0.0
+		self._livox_rpy_chk: Optional[np.ndarray] = None
+		self._livox_recv_t: float = 0.0
+		self._livox_rpy_hist: deque = deque(maxlen=self.imu_check_window)
+		self._wit_rpy_hist: deque = deque(maxlen=self.imu_check_window)
+		self._imu_chk_bad_since: Optional[float] = None
+		self.pub_imu_check = rospy.Publisher(
+			"/wave/imu_check", Float32MultiArray, queue_size=1
+		)
+		# /wave/imu_check: [livox_roll, livox_pitch, livox_yaw,
+		#                   wit_roll, wit_pitch, wit_yaw,
+		#                   d_roll_demean, d_pitch_demean, age_livox_s, age_wit_s,
+		#                   ok(1/0)]
+		if self.imu_check_enable:
+			rospy.Subscriber(
+				self.imu_check_topic, Imu, self._on_wit_imu, queue_size=1
+			)
+			rospy.loginfo(
+				"[wave][imu_check] 交叉校验已启用：%s 作为独立参照（窗口 %d 帧，"
+				"去均值容差 %.2f°）", self.imu_check_topic,
+				self.imu_check_window, self.imu_check_tol_deg)
 		self.last_header = None
 
 		if pcl is None and self.save_pcd:
 			rospy.logwarn("python-pcl 未安装，无法保存 PCD，仅发布旋转点云和指标。")
+
+		# R6.26：所有状态与订阅器就绪后**才**启动工作线程（见上方 1693 行警告）。
+		# 历史上这里提前启动过，导致 stage_c 线程在 imu_check_* 属性定义前就调用
+		# `_publish_imu_check()` ⇒ AttributeError ⇒ 线程静默死亡 ⇒
+		# /wave/params_udp 与 /wave/imu_check 双双无输出（现象极具误导性）。
+		self._start_pipeline_workers()
 
 	def _start_pipeline_workers(self) -> None:
 		if self.compute_worker_enable:
@@ -1427,11 +1838,96 @@ class LivoxWaveProcessor:
 
 		self.stage_c_thread = threading.Thread(target=self._stage_c_worker_loop, daemon=True)
 		self.stage_c_thread.start()
+		self.perf_stack_dump_enable = bool(
+			rospy.get_param("~perf_stack_dump_enable", False))
+		self.perf_stack_dump_period = float(
+			rospy.get_param("~perf_stack_dump_period", 5.0))
+		self._start_stack_sampler()
+
+	def _start_stack_sampler(self) -> None:
+		"""R6.14 诊断：周期性采样各线程 Python 栈，定位 CPU 热点。
+
+		默认关闭（perf_stack_dump_enable=false）。开启后每
+		perf_stack_dump_period 秒把该时段内“最内层帧”的命中计数打印一次。
+		用 ``sys._current_frames()`` 采样，代价仅一次字典遍历，不影响被测对象。
+		"""
+		if not self.perf_stack_dump_enable:
+			return
+		threading.Thread(target=self._stack_sampler_loop, daemon=True).start()
+
+	def _stack_sampler_loop(self) -> None:
+		import collections
+		import os
+		import sys
+
+		def _cpu_ticks():
+			"""读取本进程各线程累计 CPU 滴答数（用户+系统）。"""
+			out = {}
+			base = "/proc/self/task"
+			try:
+				tids = os.listdir(base)
+			except OSError:
+				return out
+			for tid in tids:
+				try:
+					with open("%s/%s/stat" % (base, tid)) as fh:
+						parts = fh.read().rsplit(") ", 1)[1].split()
+					out[int(tid)] = int(parts[11]) + int(parts[12])
+				except (OSError, IndexError, ValueError):
+					continue
+			return out
+
+		while not rospy.is_shutdown():
+			window = max(1.0, float(self.perf_stack_dump_period))
+			t0 = _cpu_ticks()
+			time.sleep(window)
+			t1 = _cpu_ticks()
+			rank = sorted(((t1[k] - t0.get(k, 0), k) for k in t1), reverse=True)
+			hz = float(os.sysconf("SC_CLK_TCK"))
+			rospy.loginfo("[perf][stack] 窗口 %.0f s，CPU 最高的 3 个线程：", window)
+			for delta, tid in rank[:3]:
+				rospy.loginfo("[perf][stack]   tid=%s  CPU=%.1f%%",
+							  tid, 100.0 * delta / hz / window)
+			# 对 CPU 最高的线程做高频栈采样，定位它到底在跑什么
+			hot = [tid for delta, tid in rank[:2] if delta > 0]
+			for tid in hot:
+				hist = collections.Counter()
+				hits = 0
+				for _ in range(200):
+					frame = sys._current_frames().get(tid)
+					if frame is not None:
+						key = "%s:%d:%s" % (
+							frame.f_code.co_filename.split("/")[-1],
+							frame.f_lineno, frame.f_code.co_name)
+						parent = frame.f_back
+						if parent is not None:
+							key += "  <- %s:%d:%s" % (
+								parent.f_code.co_filename.split("/")[-1],
+								parent.f_lineno, parent.f_code.co_name)
+						hist[key] += 1
+						hits += 1
+					time.sleep(0.002)
+				rospy.loginfo("[perf][stack]   -- tid=%s 命中 %d 次，Top5：", tid, hits)
+				for key, cnt in hist.most_common(5):
+					rospy.loginfo("[perf][stack]      %4d  %s", cnt, key)
 
 	def _submit_frame_to_stage_b(self, frame: WaveFrame) -> None:
 		if not self.compute_worker_enable:
 			self._process_frame_compute(frame)
 			return
+		# R6.14：分析频率上限。stage B 按“丢旧保新”只处理最新帧，而输入是 10 Hz，
+		# 不设上限时它会吃掉所有可用 CPU（单帧变便宜只会让频率升高，总占用仍 100%）。
+		# 所有口径（ 4σ/SIG/ZC/探针谱/LSE）都是 300 s 窗统计量，1 Hz 更新无损。
+		if self.analysis_max_hz > 0.0:
+			try:
+				_t_frame = float(frame.stamp.to_sec())
+			except Exception:
+				_t_frame = 0.0
+			if (_t_frame > 0.0 and self._last_analysis_stamp > 0.0
+					and (_t_frame - self._last_analysis_stamp)
+					< (1.0 / self.analysis_max_hz) - 1e-6):
+				return
+			self._last_analysis_stamp = _t_frame
 		with self.stage_b_lock:
 			self.stage_b_queue.append(frame)
 		self.stage_b_event.set()
@@ -1480,7 +1976,19 @@ class LivoxWaveProcessor:
 				pending_rows = 0
 				last_csv_flush = now_t
 
-			self._try_send_udp_from_snapshot()
+			# R6.27：每次迭代独立捕获异常。此前这两个调用是**裸调用**——
+			# 只要其中一个抛一次异常，整个 stage_c 线程就永久死亡，现象是
+			# /wave/params_udp 与 /wave/imu_check 同时停止而节点看似正常
+			# （已踩过两次，极难排查）。这里保证单次失败不影响后续迭代。
+			for _fn, _nm in ((self._try_send_udp_from_snapshot, "_try_send_udp"),
+			                 (self._publish_imu_check, "_publish_imu_check")):
+				try:
+					_fn()
+				except Exception as exc:
+					import traceback
+					rospy.logerr_throttle(
+						10.0, "[wave][stage-c] %s 异常: %s\n%s",
+						_nm, exc, traceback.format_exc())
 			time.sleep(0.01)
 
 		self._try_send_udp_from_snapshot(force=True)
@@ -1550,27 +2058,112 @@ class LivoxWaveProcessor:
 		self.last_rot_time = rospy.Time.now()
 		self._update_pose_tf(self.rot_angles_deg, self.last_rot_time)
 
+	def _imu_attitude_quat(self, msg: Imu, stamp_s: float) -> np.ndarray:
+		"""当前传感器相对水平面的姿态四元数 (x, y, z, w)，方向 sensor -> level。
+
+		优先使用消息自带 orientation；Livox 驱动的 /livox/imu 只填角速度与加速度、
+		orientation 恒为全零，此时用 Mahony 互补滤波（gyro 积分 + accel 重力校正）
+		在线估计姿态，保证波浪频段的姿态由陀螺主导、重力只做慢速修正。
+		"""
+		o = msg.orientation
+		q_norm = math.sqrt(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w)
+		mode = self.imu_attitude_source
+		if mode in ("orientation", "msg") or (mode == "auto" and q_norm > 1e-6):
+			return np.array([o.x, o.y, o.z, o.w], dtype=np.float64)
+		if self._imu_att_est is None:
+			self._imu_att_est = ImuAttitudeEstimator(
+				kp=self.imu_attitude_kp,
+				ki=self.imu_attitude_ki,
+				accel_tolerance=self.imu_attitude_accel_tolerance,
+			)
+			rospy.loginfo(
+				"rot_topic=%s 无 orientation 字段(全零)，启用互补滤波姿态估计 kp=%.2f ki=%.3f",
+				self.rot_topic,
+				self.imu_attitude_kp,
+				self.imu_attitude_ki,
+			)
+		a = msg.linear_acceleration
+		g = msg.angular_velocity
+		return self._imu_att_est.update(stamp_s, g.x, g.y, g.z, a.x, a.y, a.z)
+
 	def _on_rot_imu(self, msg: Imu) -> None:
 		if msg is None:
 			return
-		q = msg.orientation
-		raw_angles_deg = self._quat_to_rpy_deg(float(q.x), float(q.y), float(q.z), float(q.w))
-
-		if self.imu_zero_enable and (not self.imu_zero_ready):
-			self.imu_zero_accum += raw_angles_deg.astype(np.float64)
+		stamp_s = 0.0
+		if hasattr(msg, "header") and msg.header.stamp.to_sec() > 0.0:
+			stamp_s = float(msg.header.stamp.to_sec())
+		if (not np.isfinite(stamp_s)) or stamp_s <= 0.0:
+			stamp_s = float(time.time())
+		q_cur = self._imu_attitude_quat(msg, stamp_s)
+		raw_angles_deg = self._quat_to_rpy_deg(
+			float(q_cur[0]), float(q_cur[1]), float(q_cur[2]), float(q_cur[3])
+		)
+		# R6.26：把 /livox/imu 的原始姿态留给交叉校验用（去均值后与 wit 比）
+		if self.imu_check_enable:
+			with self._imu_chk_lock:
+				self._livox_rpy_chk = np.asarray(raw_angles_deg,
+				                                 dtype=np.float64).reshape(3)
+				self._livox_recv_t = time.time()
+				self._livox_rpy_hist.append(self._livox_rpy_chk.copy())
+			# 两个坑都踩过：
+			# ① 只按样本数（原 100 样本 = 0.5 s）：Mahony 互补滤波从单位四元数起步，
+			#    需数秒才收敛到真实倾角（实测稳态 pitch≈−55.5°）。零位被钉在近水平，
+			#    之后每帧 q_rel 都带 ~55° 假姿态 ⇒ 补偿后点云整体歪 20°。
+			# ② 要求"姿态稳定"（极差<0.5°）才固化：船一直在摇，永远不满足
+			#    （实测 1800 帧仍未收敛），compensated 根本不发布。
+			#
+			# 因此改为：先丢弃 imu_zero_warmup_samples 帧让滤波器收敛，
+			# 再取 imu_zero_init_samples 帧的**中位数**作为零位（中位数对摇摆不敏感）。
 			self.imu_zero_count += 1
-			if self.imu_zero_count >= self.imu_zero_init_samples:
-				self.imu_zero_deg = (self.imu_zero_accum / float(self.imu_zero_count)).astype(np.float32)
+			_warm = max(0, int(self.imu_zero_warmup_samples))
+			if self.imu_zero_count <= _warm:
+				self.rot_angles_ok = False
+				return
+			self.imu_zero_accum += raw_angles_deg.astype(np.float64)
+			_qc = np.asarray(q_cur, dtype=np.float64).reshape(4)
+			if np.dot(_qc, self.imu_zero_quat_accum) < 0.0:
+				_qc = -_qc
+			self.imu_zero_quat_accum += _qc
+			if not hasattr(self, "_zero_ring") or self._zero_ring is None:
+				from collections import deque as _dq
+				self._zero_ring = _dq(maxlen=max(1, int(self.imu_zero_init_samples)))
+			self._zero_ring.append(raw_angles_deg.astype(np.float64).copy())
+			# 同步累积归一化重力方向（零位“上”向量）
+			_a = msg.linear_acceleration
+			_av = np.array([_a.x, _a.y, _a.z], dtype=np.float64)
+			_an = float(np.linalg.norm(_av))
+			if _an > 1e-6:
+				self.imu_zero_up_accum += _av / _an
+				self.imu_zero_up_count += 1
+			if self._zero_ring.maxlen and len(self._zero_ring) >= self._zero_ring.maxlen:
+				_ang = np.asarray(self._zero_ring, dtype=np.float64)
+				self.imu_zero_deg = np.median(_ang, axis=0).astype(np.float32)
+				_qm = self.imu_zero_quat_accum / float(len(_ang))
+				_n = float(np.linalg.norm(_qm))
+				self.imu_zero_quat = (_qm / _n) if _n > 1e-9 else np.array([0.0, 0.0, 0.0, 1.0])
 				self.imu_zero_ready = True
+				if self.imu_zero_up_count > 0:
+					_up = self.imu_zero_up_accum / float(self.imu_zero_up_count)
+					_un = float(np.linalg.norm(_up))
+					self.imu_zero_up = (_up / _un) if _un > 1e-9 else None
 				rospy.loginfo(
-					"姿态零位标定完成(IMU): samples=%d zero=[%.2f, %.2f, %.2f] deg",
-					self.imu_zero_count,
+					"姿态零位标定完成(IMU): 预热=%d 样本=%d zero=[%.2f, %.2f, %.2f] deg"
+					" quat=[%.4f, %.4f, %.4f, %.4f] up=%s",
+					_warm, len(_ang),
 					self.imu_zero_deg[0],
 					self.imu_zero_deg[1],
 					self.imu_zero_deg[2],
+					self.imu_zero_quat[0], self.imu_zero_quat[1],
+					self.imu_zero_quat[2], self.imu_zero_quat[3],
+					("(%.3f,%.3f,%.3f)" % tuple(self.imu_zero_up))
+					if self.imu_zero_up is not None else "None",
 				)
 			else:
 				# 零位未完成前不输出补偿角，避免初值将点云整体拉歪
+				rospy.loginfo_throttle(
+					10.0, "[wave][imu_zero] 采集中 %d/%d（已预热 %d 帧）",
+					len(self._zero_ring),
+					int(self._zero_ring.maxlen or 0), _warm)
 				self.rot_angles_ok = False
 				return
 
@@ -1578,11 +2171,82 @@ class LivoxWaveProcessor:
 			self.rot_angles_deg = self._angle_diff_deg(raw_angles_deg, self.imu_zero_deg).astype(np.float32)
 		else:
 			self.rot_angles_deg = raw_angles_deg
-		# yaw 保留用于记录与诊断；补偿矩阵内部只使用 roll/pitch
-		self.rot_comp_matrix = build_rotation_compensation_matrix(self.rot_angles_deg)
+		if self.rot_compensate_frame == "sensor":
+			# 完整姿态口径：用**相对零位**的姿态构造补偿矩阵（R5.16 修正系变换）。
+			#
+			# 记号（全部 body→world 列向量约定）：
+			#   R_static  LiDAR 相对船体的静态安装倾角（60°）
+			#   R_zero    零位时 LiDAR 在世界系中的姿态（≈ R_static，船体水平）
+			#   q_rel     零位 → 当前的相对旋转，**在传感器/IMU 体系下表达**
+			#   R_rel      = quaternion_to_matrix3(q_rel)，传感器系相对旋转
+			#   R_world(t) = R_delta · R_zero，其中 R_delta 是**世界系**下的相对旋转
+			#
+			# 关键点（R5.16）：q_rel 是传感器系表达，不能直接当作世界系旋转用。
+			# 两者差一个共轭变换：
+			#   R_delta = R_static · R_rel · R_static⁻¹
+			# 旧实现直接用 M = R_relᵀ，漏了这个共轭 ⇒ 60° 安装角与 roll/pitch
+			# 分解不正交，产生约 4° 的交叉耦合残差（实测补偿后倾角 5.99°→9.89°）。
+			#
+			# 补偿矩阵推导：
+			#   p_lidar      = R_world(t)⁻¹ · p_level
+			#   rotated      = R_static · p_lidar = R_static · R_world(t)⁻¹ · p_level
+			#   要 compensated = Mᵀ · rotated = p_level
+			#   ⇒ Mᵀ = R_world(t) · R_static⁻¹ ≈ R_delta   （用 R_zero ≈ R_static）
+			#   ⇒ M  = R_deltaᵀ
+			# 零位自检：R_rel = I ⇒ R_delta = I ⇒ M = I ✓
+			q_rel = _quat_mul(_quat_conj(self.imu_zero_quat), q_cur)
+			R_rel = quaternion_to_matrix3(q_rel).astype(np.float64)
+			# R_static 必须用**零位时的实际姿态**（含真实安装角），不能用标称安装角。
+			# 原实现用 fixed_tilt_matrix(rotation_deg)=56°，而实测零位姿态与之不同 ⇒
+			# 补偿在零位时就有系统误差，海面倾角从 2.98° 恶化到 47.68°（实测）。
+			# 用 imu_zero_quat 后 R_zero ≡ R_static，零位自检 M=I 严格成立。
+			if self.imu_zero_quat is not None:
+				R_static = quaternion_to_matrix3(self.imu_zero_quat).astype(np.float64)
+			else:
+				R_static = (
+					np.asarray(self.pose_tf.fixed_matrix, dtype=np.float64)
+					if self.pose_tf is not None
+					else np.asarray(fixed_tilt_matrix(self.rotation_deg), dtype=np.float64)
+				)
+			# ── 投影掉绕重力轴的 yaw 漂移（R5.17 关键修正）─────────────────
+			# Mahony 只用重力校正时，**绕重力轴的旋转不可观测**；在 56°/60° 倾斜安装下
+			# 该自由度表现为 roll 无界漂移（实测 TF roll 漂到 −87.56°）。
+			# 由于 yaw 对波浪估计无用（本就要剥离），把 R_rel 里"绕竖直轴的扭转"投影掉，
+			# 只保留能改变重力方向的部分（tilt）。
+			R_tilt = R_rel
+			if self.imu_zero_up is not None:
+				# 注意参数顺序：要的是 R 使 R·u_zero = v（把零位的"上"转到当前的"上"），
+				# 而不是 min_rotation(v→u_zero)——后者得到的是 R_rel 的逆。
+				_v = R_rel @ self.imu_zero_up
+				R_tilt = min_rotation_between(self.imu_zero_up, _v)
+			# 传感器系 → 世界系（共轭）
+			R_delta = R_static @ R_tilt @ R_static.T
+			# 再剥离一次世界系 yaw：补偿只需摆平倾斜，yaw 会使固定探针栅格覆盖区漂移
+			_yaw = math.atan2(float(R_delta[1, 0]), float(R_delta[0, 0]))
+			_cz, _sz = math.cos(-_yaw), math.sin(-_yaw)
+			_Rz_inv = np.array([[_cz, -_sz, 0.0],
+								[_sz, _cz, 0.0],
+								[0.0, 0.0, 1.0]], dtype=np.float64)
+			R_delta = _Rz_inv @ R_delta
+			self.rot_comp_matrix = np.asarray(R_delta.T, dtype=np.float32)
+			# TF 直接发布这个旋转（level → tilted），保证 RViz 与 compensated 一致
+			self._level_delta = R_delta
+			self._level_delta_stamp = self.last_rot_time if hasattr(self, "last_rot_time") else None
+		else:
+			# 历史口径：仅用 roll/pitch 欧拉角（yaw 不参与），要求 IMU 近似水平安装
+			self.rot_comp_matrix = build_rotation_compensation_matrix(self.rot_angles_deg)
 		self.rot_angles_ok = True
 		self.last_rot_time = msg.header.stamp if (hasattr(msg, "header") and msg.header.stamp.to_sec() > 0.0) else rospy.Time.now()
-		self._update_pose_tf(self.rot_angles_deg, self.last_rot_time)
+		# TF 发布：sensor 口径下必须发布**真正用于补偿的旋转矩阵**，
+		# 不能用 rot_angles_deg —— 它是 Mahony 欧拉角，在 60° 倾斜安装下会绕重力轴
+		# 漂移（实测 roll 漂到 −87.56°），RViz 里 "wave_level + /livox/lidar" 就会看不清。
+		if self.rot_compensate_frame == "sensor" and self._level_delta is not None:
+			try:
+				self.pose_tf.update_level_rotation(self._level_delta, self.last_rot_time)
+			except Exception as exc:
+				rospy.logwarn_throttle(self.log_throttle_sec, "发布 level 旋转 TF 失败: %s", exc)
+		else:
+			self._update_pose_tf(self.rot_angles_deg, self.last_rot_time)
 
 		# IMU 频域积分垂荡：喂入 linear_acceleration.z + 当前姿态
 		if self.imu_heave_estimator is not None:
@@ -1602,6 +2266,124 @@ class LivoxWaveProcessor:
 		if isinstance(msg, Imu):
 			self._on_rot_imu(msg)
 			return
+
+	# ── R6.26：/wit/imu 交叉校验 ─────────────────────────────────────
+	def _on_wit_imu(self, msg: Imu) -> None:
+		"""/wit/imu 回调：独立估计姿态，仅用于与 /livox/imu 交叉校验。
+
+		**不参与**任何补偿/测波计算（补偿仍只用 /livox/imu），避免二次引入
+		安装差异带来的误差。
+		"""
+		if msg is None:
+			return
+		try:
+			stamp_s = 0.0
+			if hasattr(msg, "header") and msg.header.stamp.to_sec() > 0.0:
+				stamp_s = float(msg.header.stamp.to_sec())
+			if (not np.isfinite(stamp_s)) or stamp_s <= 0.0:
+				stamp_s = float(time.time())
+			g = msg.angular_velocity
+			a = msg.linear_acceleration
+			if not all(np.isfinite(v) for v in (g.x, g.y, g.z, a.x, a.y, a.z)):
+				return
+			if (abs(g.x) + abs(g.y) + abs(g.z)) < 1e-12 and \
+					(abs(a.x) + abs(a.y) + abs(a.z)) < 1e-12:
+				return                      # 全零帧（驱动未就绪）跳过
+			if self._wit_att_est is None:
+				self._wit_att_est = ImuAttitudeEstimator(
+					kp=self.imu_attitude_kp,
+					ki=self.imu_attitude_ki,
+					accel_tolerance=self.imu_attitude_accel_tolerance,
+				)
+			q = self._wit_att_est.update(stamp_s, g.x, g.y, g.z, a.x, a.y, a.z)
+			if q is None:
+				return
+			rpy = np.asarray(self._quat_to_rpy_deg(
+				float(q[0]), float(q[1]), float(q[2]), float(q[3])),
+				dtype=np.float64).reshape(3)
+			with self._imu_chk_lock:
+				self._wit_rpy = rpy
+				self._wit_recv_t = time.time()
+				self._wit_rpy_hist.append(rpy.copy())
+		except Exception as exc:
+			rospy.logerr_throttle(
+				10.0, "[wave][imu_check] /wit/imu 处理失败: %s", exc)
+
+	def _publish_imu_check(self) -> None:
+		"""发布 /wave/imu_check 并在去均值偏差超限时告警。
+
+		为什么要**去均值**：两路 IMU 安装姿态不同（livox pitch≈55.6°、
+		wit pitch≈0.6°），绝对角天然差 55°，直接比会永远报警。真正要校验的是
+		「两者是否测到同一条船的同一运动」，所以各自减去自身滑动均值后再比。
+		"""
+		if not getattr(self, "imu_check_enable", False):
+			return
+		now = time.time()
+		with self._imu_chk_lock:
+			l_rpy = None if self._livox_rpy_chk is None else self._livox_rpy_chk.copy()
+			w_rpy = None if self._wit_rpy is None else self._wit_rpy.copy()
+			l_t = float(self._livox_recv_t)
+			w_t = float(self._wit_recv_t)
+			l_hist = list(self._livox_rpy_hist)
+			w_hist = list(self._wit_rpy_hist)
+		age_l = (now - l_t) if l_t > 0.0 else float("inf")
+		age_w = (now - w_t) if w_t > 0.0 else float("inf")
+		nan = float("nan")
+		out = [nan] * 11
+		if l_rpy is not None:
+			out[0:3] = [float(l_rpy[0]), float(l_rpy[1]), float(l_rpy[2])]
+		if w_rpy is not None:
+			out[3:6] = [float(w_rpy[0]), float(w_rpy[1]), float(w_rpy[2])]
+
+		d_roll = d_pitch = nan
+		ok = 0.0
+		# 历史足够长才做去均值比较（否则均值本身不稳）
+		min_hist = max(20, self.imu_check_window // 6)
+		if len(l_hist) >= min_hist and len(w_hist) >= min_hist \
+				and l_rpy is not None and w_rpy is not None \
+				and age_l <= 10.0 and age_w <= 10.0:
+			la = np.asarray(l_hist, dtype=np.float64)
+			wa = np.asarray(w_hist, dtype=np.float64)
+			# 只比 roll / pitch：yaw 对两路都不可观测（无磁力计）
+			d_roll = float((l_rpy[0] - la[:, 0].mean()) - (w_rpy[0] - wa[:, 0].mean()))
+			d_pitch = float((l_rpy[1] - la[:, 1].mean()) - (w_rpy[1] - wa[:, 1].mean()))
+			bad = (abs(d_roll) > self.imu_check_tol_deg) or \
+			      (abs(d_pitch) > self.imu_check_tol_deg)
+			ok = 0.0 if bad else 1.0
+			if bad:
+				if self._imu_chk_bad_since is None:
+					self._imu_chk_bad_since = now
+				elif (now - self._imu_chk_bad_since) >= 10.0:
+					rospy.logwarn_throttle(
+						30.0,
+						"[wave][imu_check] 两路 IMU 去均值后偏差超限："
+						"d_roll=%.2f° d_pitch=%.2f°（容差 %.2f°，持续 %.0f s）"
+						"——检查 /livox/imu 或 /wit/imu 的零偏/安装/链路",
+						d_roll, d_pitch, self.imu_check_tol_deg,
+						now - self._imu_chk_bad_since)
+			else:
+				if self._imu_chk_bad_since is not None:
+					rospy.loginfo("[wave][imu_check] 两路 IMU 偏差恢复正常")
+				self._imu_chk_bad_since = None
+		out[6] = d_roll
+		out[7] = d_pitch
+		out[8] = float(age_l) if np.isfinite(age_l) else nan
+		out[9] = float(age_w) if np.isfinite(age_w) else nan
+		out[10] = ok
+		try:
+			_msg = Float32MultiArray()
+			_msg.layout.dim = [
+				MultiArrayDimension(
+					label="livox_rpy,wit_rpy,d_roll_demean,d_pitch_demean,"
+					      "age_livox_s,age_wit_s,ok",
+					size=11, stride=11)
+			]
+			_msg.data = [float(v) for v in out]
+			self.pub_imu_check.publish(_msg)
+		except Exception as exc:
+			# 不静默吞异常：以前这里 pass，导致话题无输出且无从排查。
+			rospy.logerr_throttle(
+				10.0, "[wave][imu_check] 发布失败: %s", exc)
 
 	def _on_image_name(self, msg: String) -> None:
 		if msg is None:
@@ -1688,18 +2470,260 @@ class LivoxWaveProcessor:
 		except Exception:
 			pass
 
+	# ── R6.26：多口径融合（UDP 用）────────────────────────────────────
+	def _make_caliber_cb(self, key: str, index: int, dst: str):
+		"""构造某个口径的缓存回调：只记录**有限值**，NaN 不覆盖旧值。
+
+		不覆盖旧值的理由：某口径偶尔返回 NaN（例如 LSE 贴边抑制 Tp、或
+		ZC 探针不足）时，应继续用它的上一个有效值参与融合，而不是把它踢出去
+		导致融合口径集合抖动。
+		"""
+		cache = self._cal_hs_cache if dst == "hs" else self._cal_dir_cache
+
+		def _cb(msg) -> None:
+			try:
+				if index >= len(msg.data):
+					return
+				v = float(msg.data[index])
+				if not np.isfinite(v):
+					return
+				cache[key] = (time.time(), v)
+			except Exception:
+				return
+
+		return _cb
+
+	def _caliber_values(self, dst: str) -> dict:
+		"""取新鲜（<= udp_caliber_fresh_sec）且有限的各口径值。"""
+		cache = self._cal_hs_cache if dst == "hs" else self._cal_dir_cache
+		now = time.time()
+		out = {}
+		for k, item in cache.items():
+			try:
+				t, v = item
+			except Exception:
+				continue
+			if (now - float(t)) > self.udp_caliber_fresh_sec:
+				continue
+			if not np.isfinite(v):
+				continue
+			out[k] = float(v)
+		return out
+
+	def _fuse_hs_from_calibers(self) -> float:
+		"""5 个波高口径融合 → Hs(m)。全部无效时返回 NaN。"""
+		vals = [v for v in self._caliber_values("hs").values()
+		        if np.isfinite(v) and v > 0.0]
+		if not vals:
+			return float("nan")
+		if self.udp_hs_fuse == "mode":
+			# 众数：按 0.05 m 分箱取最高频箱的中位（连续量不能直接用 mode）
+			arr = np.asarray(vals, dtype=float)
+			bins = np.round(arr / 0.05).astype(np.int64)
+			uniq, cnt = np.unique(bins, return_counts=True)
+			best = uniq[int(np.argmax(cnt))]
+			sel = arr[bins == best]
+			return float(np.median(sel)) if sel.size else float(np.median(arr))
+		# 默认中位数：对单口径跳变/离群稳健
+		return float(np.median(np.asarray(vals, dtype=float)))
+
+	def _fuse_dir_from_calibers(self) -> float:
+		"""3 个浪向口径的**等权圆形中位数** → 发布角（迎浪 180°，随浪 0°）。
+
+		各口径的原始语义（均为**传播方向**，即波往哪走）：
+		  · ``dir_probe``：十字探针阵互相关时滞，**360° 完整**；
+		  · ``dir_lse`` / ``dir_grad``：只给 **mod 180**（180° 二义性：
+		    波往 0° 走与往 180° 走，在梯度/功率谱上完全相同）。
+
+		★ 为什么**不做** +180 转换（关键，容易搞错）：
+		  船艏 = +X = 方位 0°，
+		    · 迎浪（波从船艏来）⇒ 来源 0°，传播 **180°**；
+		    · 随浪（波从船艉来）⇒ 来源 180°，传播 **0°**。
+		  用户要求的「迎浪=180、随浪=0」恰好**等于传播方向本身**，
+		  所以直接输出融合后的传播方向，不能再 +180。
+
+		R6.33 两处根因修正（现场实测「浪向一直变化」的**根本原因**）：
+
+		① **参考分支不能再取 probe**。旧实现 ``ref = dir_probe``，而 probe 在
+		   小波高时是**近乎随机的噪声**（实测 Hs≈0.14 m 下连续输出
+		   7.7° → −73.5° → 73.2° → −115.9° → 104.7° → −85.0° …）。
+		   由于 mod180 口径的展开**全部以 ref 为基准**，ref 一乱，
+		   所有口径都被拽到错误分支；更糟的是 probe 自身偏差恒为 0，
+		   在 3 点中位数里**永远占据中间位**，等于让噪声直接决定输出。
+		   现改为以「**自己上一次发送值**」``last_udp_dir_deg`` 为参考——
+		   这是唯一有物理连续性的量（浪向不可能在 1 s 内翻几十度）。
+
+		② **两级分支判决**。旧实现把 mod180 口径一律按「离 ref 最近」展开，
+		   而 ref 曾是 probe —— 于是「参考错」+「分支错」叠加，整条链失效。
+		   现分两级：
+		     · 一级（连续性）：按 ``last_udp_dir_deg`` 做 mod180 折叠，
+		       门内口径取中位。只要有任何一路还在门内就直接输出，
+		       保证输出连续、不跟噪声走；
+		     · 二级（转向识别）：一级全部门外时，枚举 mod180 口径的两个候选
+		       分支（v 与 v+180），取**全体最小包含弧长**最小的组合。
+		       弧长 ≤ 门限 ⇒ 各口径其实高度自洽，这是**真实转向**，接受；
+		       否则互相矛盾 ⇒ 返回 NaN，上层 hold。
+
+		③ **离群门控**：偏离参考超过 ``udp_dir_gate_deg``（默认 45°）的口径
+		   不参与中位，避免两个坏口径「联手」把结果拖走。
+		"""
+		items = self._caliber_values("dir")
+		if not items:
+			return float("nan")
+
+		# R6.34：哪些口径只有 mod180。`dir_grad` 是**真二义**（结构张量对波面
+		# 整体取反不变，v 与 −v 都是特征向量）；`dir_lse` 自 R6.34 起已放开到
+		# 0~360°，不再需要折叠，`lse_spec_dir_full_circle=False` 时才退回 mod180。
+		_lse_full = bool(getattr(self, "lse_spec_dir_full_circle", True))
+		_mod180_keys = (("dir_grad",) if _lse_full
+		                else ("dir_lse", "dir_grad"))
+
+		# ── 确定 360° 参考 ──
+		# R6.33：优先**自身历史**（唯一有物理连续性的参考）。
+		# R6.34：首帧（无历史）优先用 `dir_lse` —— 它已放开到 0~360° 且是
+		# RSS 面直接给出的可靠解；probe 在小波高下近乎随机，仅作最后兜底。
+		ref = None
+		_ref_src = "none"
+		if np.isfinite(self.last_udp_dir_deg):
+			ref = float(self.last_udp_dir_deg) % 360.0
+			_ref_src = "last"
+		elif (_lse_full and "dir_lse" in items
+		      and np.isfinite(items["dir_lse"])):
+			ref = float(items["dir_lse"]) % 360.0
+			_ref_src = "lse"
+		elif "dir_probe" in items and np.isfinite(items["dir_probe"]):
+			ref = float(items["dir_probe"]) % 360.0
+			_ref_src = "probe"
+
+		def _arc(deg_list) -> float:
+			"""一组角度的**最小包含弧长**（°）。"""
+			d = np.sort(np.asarray(deg_list, dtype=float) % 360.0)
+			if d.size <= 1:
+				return 0.0
+			gaps = np.diff(np.concatenate([d, [d[0] + 360.0]]))
+			return float(360.0 - float(gaps.max()))
+
+		def _cands(keys_k_vals):
+			"""360° 完整口径单候选，mod180 口径双候选（v 与 v+180）。"""
+			out = []
+			for k, v in keys_k_vals:
+				v = float(v) % 360.0
+				out.append([v, (v + 180.0) % 360.0]
+				           if k in _mod180_keys else [v])
+			return out
+
+		kv = [(k, items[k]) for k in items]
+		cands = _cands(kv)
+		gate = abs(float(getattr(self, "udp_dir_gate_deg", 45.0)))
+
+		# ══ 第一优先：按 ref 做 mod180 折叠（连续性）══
+		# lse/grad 只确定「方向所在的直线」，把差值折到 mod180 域 [0,180)，
+		# 再取最短角 (-90,90] 后加回 ref。
+		# ⚠ 别用 mod360 公式 ((v-ref+180)%360)-180：它在 |v-ref|≈180° 时恒
+		#   退化为 ±180（边界不收敛），历史上正因此报错 20.7° vs 正确 199°。
+		if ref is not None:
+			devs = []
+			for k, v in kv:
+				v = float(v) % 360.0
+				if k in _mod180_keys:
+					d = (v - ref) % 180.0
+					if d > 90.0:
+						d -= 180.0
+					v = ref + d
+				devs.append(((v - ref + 180.0) % 360.0) - 180.0)
+			devs = np.asarray(devs, dtype=float)
+			_in = devs[np.abs(devs) <= gate] if gate > 0.0 else devs
+			if _in.size > 0:
+				return float((ref + float(np.median(_in))) % 360.0)
+
+		# ══ 第二优先：全部离群 → 判「真实转向」还是「互相矛盾」══
+		# 枚举 mod180 口径的候选分支组合，取**最小包含弧长**最小者：
+		# 弧长 ≤ gate 说明各口径其实高度自洽（只是真的转了），接受；
+		# 否则说明互相矛盾，返回 NaN 让上层 hold。
+		combos = [()]
+		for opts in cands:
+			combos = [c + (o,) for c in combos for o in opts]
+		best, best_arc = None, None
+		for combo in combos:
+			a = _arc(combo)
+			if best_arc is None or a < best_arc - 1e-9:
+				best_arc, best = a, combo
+		if best is None:
+			return float("nan")
+		vals = [float(v) % 360.0 for v in best]
+
+		if ref is None:
+			_rad = float(np.angle(np.mean(np.exp(1j * np.deg2rad(np.asarray(vals))))))
+			return float(np.rad2deg(_rad) % 360.0)
+
+		if gate <= 0.0 or best_arc <= gate:
+			if best_arc > 0.0:
+				try:
+					rospy.loginfo_throttle(
+						30.0,
+						"[wave][dir_fuse] 全部口径距参考 %.0f° 以上但彼此自洽"
+						"（弧长 %.1f°, ref=%.1f°@%s）→ 接受真实转向",
+						gate, best_arc, ref, _ref_src)
+				except Exception:
+					pass
+			_d = np.asarray([((v - ref + 180.0) % 360.0) - 180.0 for v in vals],
+			                dtype=float)
+			return float((ref + float(np.median(_d))) % 360.0)
+		try:
+			rospy.logwarn_throttle(
+				30.0,
+				"[wave][dir_fuse] 全部口径离群且互相矛盾（最小弧长 %.0f° > %.0f°, "
+				"ref=%.1f°@%s）→ 本轮 hold 上次值",
+				best_arc, gate, ref, _ref_src)
+		except Exception:
+			pass
+		return float("nan")
+
+
 	def _callback(self, msg: PointCloud2) -> None:
-		"""每帧处理：读点云→补偿/旋转/过滤→发布→预过滤/MAD→入队。"""
-		self._publish_record_cloud_1hz(msg)
-		# 1) 读取点云 (x,y,z)
-		flat = np.fromiter(
-			(v for p in pc2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True) for v in p),
-			dtype=np.float32,
-		)
-		if flat.size == 0:
+		"""每帧处理：读点云→去零值→发布干净点云→补偿/旋转/过滤→预过滤/MAD→入队。"""
+		# 1) 读取点云 (x,y,z)：优先 numpy 结构化视图（快 10~50×）；
+		#    字段布局不支持时回退到 pc2.read_points（逐点 Python 解包）。
+		points = pointcloud2_to_xyz(msg)
+		if points is None:
+			flat = np.fromiter(
+				(v for p in pc2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True) for v in p),
+				dtype=np.float32,
+			)
+			points = flat.reshape(-1, 3)
+		if points.shape[0] == 0:
 			rospy.logwarn_throttle(self.log_throttle_sec, "收到空点云 /livox/lidar")
 			return
-		points = flat.reshape(-1, 3)
+		# 1b) 去掉 Livox 无效光束填充的 (0,0,0)。
+		# `skip_nans=True` 只过滤 NaN，不过滤这颗雷达用 0 填充的无效样本；
+		# 实测异常时刻 24000 点里 23952 个是 (0,0,0)（健康时也常有数十个）。
+		# 必须在**所有**下游计算之前剔除，否则：
+		#   · var(z) 被 (0,0,0) 拉偏 → LSE/4σ/SIG 波高虚高；
+		#   · 探针格内中值被拉到 0 → 序列失真。
+		# preprocess_points 里也做了同样过滤，但那是在 LSE/dir_lse 取数之后，
+		# 所以这里必须提前做一次。
+		_n_in = int(points.shape[0])
+		_nz = (points[:, 0] != 0.0) | (points[:, 1] != 0.0) | (points[:, 2] != 0.0)
+		if not _nz.all():
+			points = points[_nz]
+			if points.shape[0] == 0:
+				rospy.logwarn_throttle(self.log_throttle_sec, "整帧均为 (0,0,0)，丢弃该帧")
+				return
+			try:
+				rospy.loginfo_throttle(
+					30.0, "[wave][zero] 剔除 (0,0,0) 填充点 %d/%d（%.1f%%）",
+					_n_in - int(points.shape[0]), _n_in,
+					100.0 * (_n_in - points.shape[0]) / max(_n_in, 1))
+			except Exception:
+				pass
+		# 1c) 发布“干净原始点云”（去零值、未旋转、未过滤），供录 bag 与离线复算。
+		# 全速 10 Hz（在本回调里发，不进主循环队列），且不含 (0,0,0) 填充，
+		# bag 体积可减约 40%，离线复算只需再做同样的 x/y 裁剪与旋转。
+		if self.pub_clean is not None:
+			try:
+				self.pub_clean.publish(xyz_to_pointcloud2(msg.header, points))
+			except Exception:
+				pass
 		_noise_model_for_frame = None
 		if self.noise_shadow_enable:
 			with self._noise_model_lock:
@@ -1720,32 +2744,11 @@ class LivoxWaveProcessor:
 		except Exception:
 			pass
 		self._last_raw_frame_pts = int(points.shape[0])  # R3.4：订阅入口每帧原始点数（面板"点云数量"口径）
-		# R3.5：LSE 联合测向的观测累积（原始 (t,x,y,z)，每帧全部点）
-		if self.dir_lse_enable:
-			try:
-				_t_lse = float(msg.header.stamp.to_sec())
-				if _t_lse > 0.0:
-					for _p in points:
-						self._dir_lse_buf.append((_t_lse, float(_p[0]), float(_p[1]), float(_p[2])))
-					# R3.6：缓冲窗取 max(dir_lse 窗, lse_spec 谱窗)——谱窗已改 300 s
-					_keep_sec = max(float(self.dir_lse_window_sec),
-									float(self.lse_spec_win_sec) + 10.0)
-					_tmin = _t_lse - _keep_sec
-					while self._dir_lse_buf and self._dir_lse_buf[0][0] < _tmin:
-						self._dir_lse_buf.popleft()
-					# 300 s × 40 点/s ≈ 12000，留 2× 余量
-					while len(self._dir_lse_buf) > self._dir_lse_buf_max:
-						self._dir_lse_buf.popleft()
-			except Exception:
-				pass
-		# R5.9：LSE 谱独立缓冲（dir_lse 关闭时也必须有输入；按帧存储+抽帧+限行）
-		if self.lse_spec_enable:
-			try:
-				_t_lse_spec = float(msg.header.stamp.to_sec())
-				if _t_lse_spec > 0.0:
-					self._lse_buf.append(_t_lse_spec, points)
-			except Exception:
-				pass
+		# 注：LSE / dir_lse 的观测累积已移到 preprocess_points 之后（R5.15）。
+		# 原来这里直接用**原始倾斜点云** points 喂 LSE，是个真实缺陷：
+		# LiDAR 静态倾角 60°，原始系里 z 跨 10.5 m（std 2.37 ⇒ 4σ≈9.5 m），
+		# 而波浪信号只有 0.5 m 量级 ⇒ LSE 的 Hm0 被姿态倾斜项主导（实测偏高 7.6 倍）。
+		# 4σ/SIG/集合谱用的都是摆平后的 points_sigzc，LSE 必须保持一致。
 		if self.noise_shadow_enable:
 			try:
 				_t_noise = float(msg.header.stamp.to_sec())
@@ -1774,6 +2777,44 @@ class LivoxWaveProcessor:
 			noise_truth_counts["preprocess"] = int(np.count_nonzero(noise_labels))
 		else:
 			rotated, compensated, xfiltered, reason_rot, skips = _preprocess_result
+		# 2b) LSE / dir_lse 观测累积：用**摆平后**的点云（与 4σ/SIG/集合谱同口径）。
+		# 摆平 = 静态倾角 + 动态姿态补偿；若补偿不可用则退回 rotated（仍有静态倾角，
+		# 此时 LSE 会明显偏高，日志会打印 [lse][input] 提示）。
+		_lse_src = compensated if compensated is not None else rotated
+		if _lse_src is not None and _lse_src.shape[0] > 0:
+			try:
+				_t_lse = float(msg.header.stamp.to_sec())
+			except Exception:
+				_t_lse = 0.0
+			if _t_lse > 0.0:
+				_lse_pts = self._lse_frame_points(_lse_src)
+				if self.dir_lse_enable:
+					try:
+						for _p in _lse_pts:
+							self._dir_lse_buf.append(
+								(_t_lse, float(_p[0]), float(_p[1]), float(_p[2])))
+						_keep_sec = max(float(self.dir_lse_window_sec),
+										float(self.lse_spec_win_sec) + 10.0)
+						_tmin = _t_lse - _keep_sec
+						while self._dir_lse_buf and self._dir_lse_buf[0][0] < _tmin:
+							self._dir_lse_buf.popleft()
+						while len(self._dir_lse_buf) > self._dir_lse_buf_max:
+							self._dir_lse_buf.popleft()
+					except Exception:
+						pass
+				if self.lse_spec_enable:
+					try:
+						self._lse_buf.append(_t_lse, _lse_pts)
+					except Exception:
+						pass
+				try:
+					rospy.loginfo_throttle(
+						60.0,
+						"[lse][input] 用%s点云: n=%d z_std=%.3f m (期望 0.1~1 m 量级)",
+						("补偿后" if compensated is not None else "仅静态旋转"),
+						int(_lse_src.shape[0]), float(np.std(_lse_src[:, 2])))
+				except Exception:
+					pass
 		# 3) 统计 x 过滤跳过
 		skip_x, skip_prefilter, skip_mad = skips
 		self.skip_x_empty += skip_x
@@ -1791,9 +2832,9 @@ class LivoxWaveProcessor:
 				rospy.logwarn_throttle(self.log_throttle_sec, "x 过滤后无有效点，丢弃该帧")
 			self._publish_noise_truth_diag(msg.header.stamp, noise_truth_counts)
 			return
-		# 4) 发布原始 x 过滤后（旋转前）点云，用于诊断 x_min 边界
-		if xfiltered is not None:
-			self.pub_xfiltered.publish(pc2.create_cloud_xyz32(msg.header, xfiltered))
+		# 4) 发布原始 x 过滤后（旋转前）点云（仅诊断用，默认关闭）
+		if xfiltered is not None and self.pub_xfiltered is not None:
+			self.pub_xfiltered.publish(xyz_to_pointcloud2(msg.header, xfiltered))
 		# 5) 发布 x 过滤后再固定旋转结果
 		self._publish_rotated(rotated, msg.header)
 		self.last_header = msg.header
@@ -2002,7 +3043,7 @@ class LivoxWaveProcessor:
 		if self.publish_stage_b_input and self.pub_stage_b_input is not None:
 			self._publish_stage_b_input(b_points_fft, msg.header)
 		if self.publish_stage_b_sigzc and self.pub_stage_b_sigzc is not None:
-			cloud_msg = pc2.create_cloud_xyz32(msg.header, b_points_sigzc)
+			cloud_msg = xyz_to_pointcloud2(msg.header, b_points_sigzc)
 			self.pub_stage_b_sigzc.publish(cloud_msg)
 
 		self._last_stage_b_n = int(b_points_sigzc.shape[0]) if b_points_sigzc is not None else 0
@@ -2035,25 +3076,31 @@ class LivoxWaveProcessor:
 				rospy.logerr("保存 PCD 失败: %s", exc)
 
 	def _publish_rotated(self, points: np.ndarray, header) -> None:
-		cloud_msg = pc2.create_cloud_xyz32(header, points)
-		self.pub_rotated.publish(cloud_msg)
+		# frame_id 必须标 `livox_tilted`，否则 RViz/下游会按 TF 再转一次。
+		# 这些点的坐标**已经是**扣掉静态倾角后的 tilted 系；若仍标 `livox_frame`
+		# （原始倾斜系），RViz 把它们从 livox_frame 变换到 wave_level 时会再叠一个
+		# −60°，造成双重旋转——这就是“rotated 与 livox_tilted 重复”的真正原因。
+		h = copy.copy(header)
+		h.frame_id = str(self.pose_tf.tilt_frame) if self.pose_tf is not None else "livox_tilted"
+		self.pub_rotated.publish(xyz_to_pointcloud2(h, points))
 
-	def _publish_record_cloud_1hz(self, cloud_msg: PointCloud2) -> None:
-		if self.record_cloud_hz <= 0.0:
-			return
-		stamp = cloud_msg.header.stamp if (hasattr(cloud_msg, "header") and cloud_msg.header.stamp.to_sec() > 0.0) else rospy.Time.now()
-		interval = 1.0 / max(self.record_cloud_hz, 1e-6)
-		if (stamp - self.last_record_cloud_pub_time).to_sec() < interval:
-			return
-		self.pub_record_cloud.publish(cloud_msg)
-		self.last_record_cloud_pub_time = stamp
+	# 注：原 `_publish_record_cloud_1hz` 已删除（R5.15）。
+	# 它把 /livox/lidar 原样转发到 /livox/lidar_record_1hz 供 bag 录制，
+	# 但转发发生在**主循环回调**里 ⇒ 实际频率被主循环帧率卡住（实测 4.9 Hz），
+	# 且转发的是带 (0,0,0) 填充的原始点云。
+	# 现改为：回调入口直接发布 `/livox/lidar_clean`（去零值、全速 10 Hz），
+	# bag 录该话题；`/livox/lidar_record_1hz` 已取消。
 
 	def _publish_compensated(self, points: np.ndarray, header) -> None:
-		cloud_msg = pc2.create_cloud_xyz32(header, points)
-		self.pub_compensated.publish(cloud_msg)
+		# 同理：这些点已摆平到**水平系**，frame_id 必须是 `wave_level`。
+		# 若继续标 `livox_frame`，RViz 会把水平点云再按 TF 转 −60° 与 −动态姿态，
+		# 看起来“wave_level 是错的”且与 compensated 重复。
+		h = copy.copy(header)
+		h.frame_id = str(self.pose_tf.level_frame) if self.pose_tf is not None else "wave_level"
+		self.pub_compensated.publish(xyz_to_pointcloud2(h, points))
 
 	def _publish_stage_b_input(self, points: np.ndarray, header) -> None:
-		cloud_msg = pc2.create_cloud_xyz32(header, points)
+		cloud_msg = xyz_to_pointcloud2(header, points)
 		self.pub_stage_b_input.publish(cloud_msg)
 
 	def _build_stage_b_fft_points(self, points: np.ndarray) -> np.ndarray:
@@ -2080,7 +3127,7 @@ class LivoxWaveProcessor:
 		else:
 			header.frame_id = "livox_frame"
 		header.stamp = stamp if (stamp is not None and hasattr(stamp, "to_sec")) else rospy.Time.now()
-		cloud_msg = pc2.create_cloud_xyz32(header, points)
+		cloud_msg = xyz_to_pointcloud2(header, points)
 		self.pub_source_best_cloud.publish(cloud_msg)
 
 	def _process_frame_compute(self, frame: WaveFrame) -> None:
@@ -2252,12 +3299,15 @@ class LivoxWaveProcessor:
 						rospy.loginfo_throttle(
 							self.log_throttle_sec,
 							"[wave][lse_spec] θ=%.2f°±%.2f Hm0=%.2f Tp=%.2f Tm01=%.2f "
-							"(Tp_sw=%.2f Tp_wd=%.2f) rss=%.3f n=%d",
+							"(Tp_sw=%.2f Tp_wd=%.2f) rss=%.3f n=%d%s",
 							_r6["dir_deg"], _r6["sigma_deg"], _r6["hm0_m"],
 							_r6["tp_s"], _r6["tm01_s"],
 							_r6.get("tp_swell_s", float("nan")),
 							_r6.get("tp_wind_s", float("nan")),
-							_r6["rss_norm"], _r6["n_samples"])
+							_r6["rss_norm"], _r6["n_samples"],
+							("  [Tp贴%s边已抑制, 原始=%.2fs]"
+							 % (_r6["tp_edge"], _r6.get("tp_raw_s", float("nan")))
+							 if _r6.get("tp_edge") else ""))
 				except Exception as _e6:
 					rospy.logwarn_throttle(self.log_throttle_sec,
 										   "[wave][lse_spec] 估计失败: %s", _e6)
@@ -2389,7 +3439,20 @@ class LivoxWaveProcessor:
 		zc_ht = None
 		if self.zc_enable:
 			allow_zc_pub = self._should_publish_period(self.last_zc_pub_time, self.zc_publish_period, stamp_best)
-			zc_ht = self._update_and_publish_zero_crossing(points_sigzc, stamp_best, allow_zc_pub)
+			# 计算节流：300 s 窗统计量无需按分析帧率(≈3 Hz)重算。发布到期时
+			# 强制更新，保证每次发布用的都是新鲜结果；否则复用上一次的值。
+			zc_due = (allow_zc_pub or self.zc_update_period <= 0.0
+					  or self._should_publish_period(self.last_zc_update_time,
+												 self.zc_update_period, stamp_best))
+			if zc_due:
+				self.last_zc_update_time = stamp_best
+			# 无论是否到期都调用：函数内部每周期都做帧累积（box_store / 探针滑窗），
+			# compute_metrics=False 只跳过逐探针指标计算。
+			_new_ht = self._update_and_publish_zero_crossing(
+				points_sigzc, stamp_best, allow_zc_pub, compute_metrics=zc_due)
+			if _new_ht is not None:
+				self._zc_last_ht = _new_ht
+			zc_ht = self._zc_last_ht
 			if allow_zc_pub:
 				self.last_zc_pub_time = stamp_best
 		_t_k2 = time.perf_counter()
@@ -2610,6 +3673,89 @@ class LivoxWaveProcessor:
 			return float("nan")
 		return float(np.median(arr))
 
+	def _lse_points_budget(self) -> int:
+		"""单帧参与 LSE 的点数预算。
+
+		优先级：显式 ``lse_points_per_frame`` > ``min(lse_max_points_per_frame,
+		lse_max_rows_total / 帧数上限)``。后者才是现场真正的约束：帧数上限由
+		``_lse_keep_sec / _lse_decim_sec`` 決定（当前 130 s / 0.2 s ≈ 658 帧），
+		乘上每帧点数就是缓冲行数，而行数直接决定 LSE 单次耗时。
+		"""
+		if self.lse_points_per_frame > 0:
+			return int(self.lse_points_per_frame)
+		hard = int(self.lse_max_points_per_frame)
+		max_frames = max(1, int(getattr(self, "_lse_max_frames", 1)))
+		rows_cap = int(getattr(self, "lse_max_rows_total", 0))
+		if rows_cap > 0:
+			by_rows = max(1, rows_cap // max_frames)
+			hard = by_rows if hard <= 0 else min(hard, by_rows)
+		return max(1, hard)
+
+	def _lse_frame_points(self, points):
+		"""LSE / dir_lse 的逐帧抽稀：每平方米点数口径 + 总行数预算封顶。
+
+		覆盖面积口径（重要修正）：用 **1m² 格的实际占用数** 度量，而不是
+		`ptp(x)*ptp(y)` 包围盒。原因：Livox 单帧是窄条扇面，原始点云
+		x 跨 41 m、y 跨 9.7 m ⇒ 包围盒 400 m²，但 24000 点只落在 **72 个 1m² 格**
+		（占用率 18%），补偿后 62.8 m² 包围盒 / 64 个占用格。包围盒把大片真空算进来，
+		会把 64 m² 的真实覆盖虚报成 402 m²（10 点/m² 于是变成 4021 点/帧）。
+		按占用格算：64 格 × 10 点/m² = **640 点/帧**，这才是“每帧每平方米 10 点”。
+
+		再用 ``_lse_points_budget()``（总行数预算 ÷ 帧数上限）封顶：LSE 单次耗时
+		由缓冲总行数决定，10 点/m² × 300 s 窗仍会超出预算。实际生效值见日志。
+
+		Livox 单帧可达 2.4 万点；不抽稀时帧缓冲的行数上限会把时间窗压成单帧，
+		`span_sec` 恒为 0，LSE 与 dir_lse 永不收敛（现场实测症状）。
+		"""
+		n = int(points.shape[0])
+		if n <= 1 or points.ndim != 2 or points.shape[1] < 2:
+			return points
+
+		n_budget = int(self._lse_points_budget())
+		n_density = n_budget
+		dens = float(getattr(self, "lse_points_per_m2", 0.0))
+		n_cell = 0
+		bbox_m2 = 0.0
+		if int(getattr(self, "lse_points_per_frame", 0)) <= 0 and dens > 0.0:
+			xs = points[:, 0]
+			ys = points[:, 1]
+			ok = np.isfinite(xs) & np.isfinite(ys)
+			if ok.any():
+				xi = xs[ok]
+				yi = ys[ok]
+				# 真实覆盖面积 = 被占用的 1m² 格数（每格 1 m²）
+				gi = np.floor(xi).astype(np.int64)
+				gj = np.floor(yi).astype(np.int64)
+				n_cell = int(np.unique(gi * 1_000_003 + gj).size)
+				bbox_m2 = float(np.ptp(xi)) * float(np.ptp(yi))
+				n_density = int(round(dens * float(n_cell)))
+		# 密度目标与行数预算取小；两者任一为 0/无效时退回另一个
+		if n_density <= 0:
+			n_cap = n_budget
+		elif n_budget <= 0:
+			n_cap = n_density
+		else:
+			n_cap = min(n_density, n_budget)
+		if n_cap <= 0:
+			return points
+
+		# 低频记录目标点数，便于现场核对“10 点/m²”的实际落值
+		try:
+			t_now = time.time()
+			if t_now - float(getattr(self, "_lse_target_log_t", 0.0)) > 60.0:
+				self._lse_target_log_t = t_now
+				rospy.loginfo_throttle(
+					60.0,
+					"[lse][decim] pts=%d -> %d (占用格=%d m² -> %d点, 包围盒=%.0f m², rows_budget=%d)",
+					n, int(n_cap), n_cell, int(n_density), bbox_m2, int(n_budget))
+		except Exception:
+			pass
+
+		if n <= n_cap:
+			return points
+		step = int(np.ceil(n / float(n_cap)))
+		return points[::step]
+
 	def _analyze_wave_for_sig(
 		self, points: np.ndarray
 	) -> Tuple[np.ndarray, float, np.ndarray, np.ndarray]:
@@ -2771,29 +3917,62 @@ class LivoxWaveProcessor:
 		return float(hs_h13)
 
 	@staticmethod
-	def _tp_hs_bounds(hs_m: float, c_lo: float = 2.4, c_hi: float = 9.5) -> "tuple[float, float]":
-		"""
-		根据有义波高 Hs 推算谱峰周期 Tp 的物理合理区间。
+	def _tp_hs_bounds(hs_m: float,
+	                  steep_max: float = 1.0 / 7.0,
+	                  steep_min: float = 1.0 / 300.0,
+	                  tp_abs_lo: float = 2.5,
+	                  tp_abs_hi: float = 25.0) -> "tuple[float, float]":
+		"""根据有义波高 Hs 与**波陡**推算谱峰周期 Tp 的物理合理区间。
 
-		物理依据（深水色散关系 L = g*T²/2π）：
-		  - 下界：最大波陡约束。有义波 Hs 对应的最大单波 Hmax ≈ 1.86Hs，
-		    近破碎临界波陡 1/7 要求 Tp ≥ sqrt(7×2π×1.86×Hs/g) ≈ 2.88×sqrt(Hs)；
-		    c_lo=2.4 留 15% 余量，兼容短峰风浪测量误差。
-		  - 上界：极平缓涌浪约束。波陡 1/143 对应 Tp ≤ sqrt(2π×143×Hs/g) ≈ 9.55×sqrt(Hs)；
-		    c_hi=9.5 基本覆盖近岸及近海典型风浪+涌浪混合海况。
-		  - 绝对限制：[2.5, 20] s 叠加。
+		R6.33：上界从 ``steep_min=1/3000`` 收紧到 **1/300**（即 ``T ≤ 13.9√Hs``），
+		因为实测证明原来的上界形同虚设，「低波高 + 十几秒」几乎全是**谱最低频
+		格点被选中**的假峰，不是真实涌浪。依据（795 519 行真实 CSV，1 271 119
+		个 (Hs,Tp) 样本）：
 
-		用法：若某 Tp 估计值超出此区间，视为无效（置 nan），换用下一优先级来源。
-		仅在 Hs 本身可信（hs_m ≥ 0.1m）时生效；否则退化为绝对限制。
+		  · 探针集合谱的 Tp 在 ``Hs<0.2 m`` 时 **43.2% 精确落在 k=16
+		    (T=18.44 s)**，``Hs∈0.2~0.5`` 时 k=15/16 合计 **74.3%**；而
+		    ``Hs≥1 m`` 时没有任何单格点超过 6.1% —— 真实涌浪的 Tp 不可能这样
+		    钉在 ``1/(k·df)`` 的整数格上（df=1/295）。这是**谱分辨率/噪声底**
+		    导致的低频堆积极值，不是物理峰。
+
+		  · 分档 A/B（抑制率 / 其中落在最低频格点 k≤20 的比例 /
+		    ``Hs≥1 m`` 抑制率）：
+
+		    | steep_min | Tmax  | 抑制   | 落在低频格点 | Hs≥1m 抑制 |
+		    |-----------|-------|--------|--------------|------------|
+		    | 1/3000    | 43.8√Hs | 8.2%  | 79.9%        | 0.0%       |
+		    | 1/1000    | 25.3√Hs | 33.9% | 72.4%        | 0.0%       |
+		    | 1/400     | 16.0√Hs | 41.3% | 61.1%        | 0.2%       |
+		    | **1/300** | **13.9√Hs** | **42.0%** | **60.5%** | **0.6%** |
+		    | 1/200     | 11.3√Hs | 43.7% | 60.0%        | 2.3%       |
+
+		    ⇒ 1/300 正处在「收益拐点」：再收紧到 1/200 只多抑制 1.7 pt，却让
+		    ``Hs≥1 m`` 的抑制率从 0.6% 跳到 2.3%（开始误杀真实短周期大浪）。
+
+		  · 物理含义：``S=1/300`` ⇒ ``Tp = 13.9√Hs`` ≈ **2.8×** Pierson-Moskowitz
+		    充分成长海的 ``4.43√Hs``，即容许「比充分成长海平缓 8 倍」的涌浪，
+		    对近岸测点已相当宽松；而 ``Ts=0.5 m ⇒ Tmax=9.8 s``，正好排除现场
+		    观察到的「0.5 m 以下出现十几秒」。
+
+		下界沿用近破碎判据 ``S ≤ 1/7`` ⇒ ``T ≥ 2.12√Hs``。
+		有效范围再与绝对限制 ``[tp_abs_lo, tp_abs_hi]`` 求交。
+
+		用法：若某 Tp 估计值超出此区间，视为无效（置 nan）。
+		仅在 Hs 可信（hs_m ≥ 0.1 m）时生效；否则退化为绝对限制。
 		"""
 		if not (np.isfinite(hs_m) and hs_m >= 0.1):
-			return (2.5, 20.0)
-		sq = float(np.sqrt(hs_m))
-		tp_lo = max(c_lo * sq, 2.5)
-		tp_hi = min(c_hi * sq, 20.0)
+			return (float(tp_abs_lo), float(tp_abs_hi))
+		g = 9.80665
+		_smax = max(float(steep_max), 1e-6)
+		_smin = max(float(steep_min), 1e-9)
+		# S = 2πH/(gT²) ⇒ T = sqrt(2πH/(gS))
+		tp_lo_phys = math.sqrt(2.0 * math.pi * float(hs_m) / (g * _smax))
+		tp_hi_phys = math.sqrt(2.0 * math.pi * float(hs_m) / (g * _smin))
+		tp_lo = max(tp_lo_phys, float(tp_abs_lo))
+		tp_hi = min(tp_hi_phys, float(tp_abs_hi))
 		if tp_lo >= tp_hi:          # 极小 Hs 边界保护
-			tp_hi = min(tp_lo * 2.0, 20.0)
-		return (tp_lo, tp_hi)
+			tp_hi = min(max(tp_lo * 2.0, float(tp_abs_lo) * 2.0), float(tp_abs_hi))
+		return (float(tp_lo), float(tp_hi))
 
 	def _estimate_tp_from_sig_hs(self) -> float:
 		"""对 SIG Hs 时间序列做 rFFT，返回主周期（秒）；数据不足时返回 nan。"""
@@ -2985,9 +4164,14 @@ class LivoxWaveProcessor:
 
 
 	def _update_and_publish_zero_crossing(
-		self, points: np.ndarray, stamp: rospy.Time, publish: bool
+		self, points: np.ndarray, stamp: rospy.Time, publish: bool,
+		compute_metrics: bool = True,
 	):
-		"""更新代表性水位时间序列并用零上跨法计算 Hs/Tp 后发布（基于原始点云）。"""
+		"""更新代表性水位时间序列并用零上跨法计算 Hs/Tp 后发布（基于原始点云）。
+
+		``compute_metrics=False`` 时仍会执行帧累积（box_store / 探针序列滑窗），
+		只跳过昂贵的逐探针指标计算与融合。
+		"""
 		result = update_and_publish_zero_crossing(
 			points,
 			stamp,
@@ -3021,6 +4205,8 @@ class LivoxWaveProcessor:
 			pub_probe_dir=self.pub_probe_dir,
 			zc_probe_dir_enable=self.zc_probe_dir_enable,
 			zc_probe_dir_period=self.zc_probe_dir_period,
+			zc_probe_dir_min_corr=self.zc_probe_dir_min_corr,
+			zc_probe_dir_min_span_sec=self.zc_probe_dir_min_span_sec,
 			zc_probe_grid_nx=self.zc_probe_grid_nx,
 			zc_probe_grid_ny=self.zc_probe_grid_ny,
 			zc_probe_partition=self.zc_probe_partition,
@@ -3038,17 +4224,30 @@ class LivoxWaveProcessor:
 			pub_params_hs_tdsig=self.pub_params_hs_tdsig,
 			zc_smooth_window_sec=self.zc_smooth_window_sec,
 			zc_extrema_interp_enable=self.zc_extrema_interp_enable,
+			zc_smooth_max_support_frac=self.zc_smooth_max_support_frac,
 			zc_box_grid_enable=self.zc_box_grid_enable,
 			zc_box_p_max=self.zc_box_p_max,
+			zc_box_step_m=self.zc_box_step_m,
+			zc_box_origin_x=self.zc_box_origin_x,
+			zc_box_origin_y=self.zc_box_origin_y,
+			zc_box_x_range=(self.zc_box_x_min, self.zc_box_x_max),
+			zc_box_y_range=(self.zc_box_y_min, self.zc_box_y_max),
+			zc_box_decim_sec=self.zc_box_decim_sec,
+			zc_box_max_probes=self.zc_box_max_probes,
+			zc_box_drop_after=self.zc_box_drop_after,
+			compute_metrics=compute_metrics,
 		)
-		# R5.11：发布逐盒诊断（失败不影响主链路）
+		# R5.11：发布逐盒诊断（失败不影响主链路）；万格栅格必须截断消息体积
 		if self.zc_box_grid_enable and isinstance(self.zc_series, dict):
 			_store = self.zc_series.get("box_store")
 			if _store is not None:
 				try:
-					_keys, _deg = _store.fusion_set()
-					self.pub_box_diag.publish(
-						Float32MultiArray(data=build_box_diag_payload(_store)))
+					_frozen = self.zc_series.get("box_keys")
+					_keys, _deg = _store.fusion_set(
+						max_boxes=self.zc_box_max_probes, frozen_keys=_frozen)
+					self.pub_box_diag.publish(Float32MultiArray(
+						data=build_box_diag_payload(
+							_store, max_boxes=self.zc_box_max_probes)))
 					self.pub_box_summary.publish(Float32MultiArray(
 						data=build_box_summary(_store, _keys, _deg, self.zc_box_p_max)))
 				except Exception:
@@ -3071,11 +4270,30 @@ class LivoxWaveProcessor:
 		if not self.grad_dir_enable:
 			return
 		t_now = float(stamp.to_sec()) if hasattr(stamp, "to_sec") else 0.0
+		# 计算降频：窗口累加对帧率不敏感，按 grad_dir_min_interval_sec 跳帧以省 CPU
+		if (self.grad_dir_min_interval_sec > 0.0
+				and self._last_grad_tensor_time is not None
+				and (t_now - self._last_grad_tensor_time) < self.grad_dir_min_interval_sec):
+			return
+		self._last_grad_tensor_time = t_now
 		if self.grad_dir_use_raw and points is not None and len(points) >= 4:  # R3.4：门 32→4（4 点帧允许；原 ≥32）
 			P = np.asarray(points, dtype=float)
+			_n_raw = int(P.shape[0])
+			_max_pts = int(self.grad_dir_max_points)
+			if _max_pts > 0 and P.shape[0] > _max_pts:
+				# 等间隔降采样：保空间均匀，避免 O(N²) 邻域计算（Livox 单帧 2.4 万点）
+				_step = int(np.ceil(P.shape[0] / float(_max_pts)))
+				P = P[::_step]
+			_t_tensor = time.perf_counter()
 			tensor = _gradient_structure_tensor_raw(
 						P[:, 0], P[:, 1], P[:, 2], radius=self.grad_dir_nb_radius,
-						min_nb=1)  # R3.4：4 点帧点饥饿极限（默认 5 每点邻居必死）
+						min_nb=1,  # R3.4：4 点帧点饥饿极限（默认 5 每点邻居必死）
+						max_neighbors=int(self.grad_dir_max_neighbors))
+			rospy.loginfo_throttle(
+				30.0,
+				"[grad][perf] 输入 %d 点 -> 参与 %d 点，结构张量耗时 %.0f ms",
+				_n_raw, int(P.shape[0]), (time.perf_counter() - _t_tensor) * 1000.0,
+			)
 		else:
 			if grid is None or x_centers is None or len(x_centers) < 2 or len(y_centers) < 2:
 				return
@@ -3146,15 +4364,51 @@ class LivoxWaveProcessor:
 					_spns.append(-1)
 			rospy.loginfo_throttle(10.0, "[r32diag] ZC序列 len=%s span=%s", _lns, _spns)
 
-			result = _probe_spectrum(
-				series_list,
-				self.zc_min_period,
-				self.zc_max_period,
-				window=self.probe_grid_spec_window,
-				n_tapers=self.probe_grid_spec_tapers,
-				level_mode=self.probe_grid_spec_level_mode,
-				diag=spec_diag,
-			)
+			# ── R6.29：优先复用 zc 模块已算好的集合谱（两者同源，只算一次）──
+			# `pg_tp_spec_s` 与 `zc_tp_spec_s` 用的是**同一个** `_probe_spectrum()`
+			# 和**同一份** probe_series，参数也一致，此前各调一次纯属浪费；
+			# 且两次调用的 span 抖动会让频率网格变化 ⇒ 5% 样本 Tp 挪格
+			# （最大差 16.7 s）的伪差。zc 按 1 Hz 更新、pg 按 20 s 节流，
+			# 所以这里读到的缓存最多 1 s 旧。缓存过期时回退到自己计算。
+			result = None
+			_ens_cache = (self.zc_series.get("ensemble_spec")
+			              if isinstance(self.zc_series, dict) else None)
+			_ens_fresh = float(
+				rospy.get_param("~probe_grid_ens_cache_fresh_sec", 10.0))
+			if isinstance(_ens_cache, dict):
+				_age = time.time() - float(_ens_cache.get("t", 0.0))
+				_fr = _ens_cache.get("freqs")
+				_Sp = _ens_cache.get("S")
+				if (0.0 <= _age <= _ens_fresh
+				        and _fr is not None and np.asarray(_fr).size >= 4
+				        and _Sp is not None and np.asarray(_Sp).size >= 4):
+					result = (float(_ens_cache["hm0"]), float(_ens_cache["tp"]),
+					          int(_ens_cache["n_probes"]),
+					          np.asarray(_fr), np.asarray(_Sp))
+					spec_diag = {"level_mode": "reuse_zc_ensemble",
+					             "cache_age_sec": float(_age)}
+					rospy.loginfo_throttle(
+						60.0,
+						"[probe_grid] 复用 zc 集合谱缓存 (age=%.1fs tp=%.2fs) 跳过重算",
+						_age, float(_ens_cache["tp"]))
+			if result is None:
+				# 段长：默认用 zc_window_sec；probe_grid_seg_sec>0 时显式覆盖
+				_seg_sec = float(self.probe_grid_seg_sec)
+				if _seg_sec <= 0.0:
+					_seg_sec = max(5.0, float(self.zc_window_sec)) - 5.0
+				rospy.loginfo_throttle(
+					30.0, "[probe_grid] seg_sec=%.0f seg_min=%.0fs max_span=%.1fs",
+					_seg_sec, 0.70 * _seg_sec, max(_spns) if _spns else 0.0)
+				result = _probe_spectrum(
+					series_list,
+					self.zc_min_period,
+					self.zc_max_period,
+					seg_sec=_seg_sec,
+					window=self.probe_grid_spec_window,
+					n_tapers=self.probe_grid_spec_tapers,
+					level_mode=self.probe_grid_spec_level_mode,
+					diag=spec_diag,
+				)
 			tm = mean_upcrossing_period(series_list, self.zc_min_period, self.zc_max_period)
 		else:
 			result = update_probe_grid(
@@ -3202,6 +4456,22 @@ class LivoxWaveProcessor:
 				float(spec_diag.get("seg_sec", 0.0)),
 			)
 		hm0, tp, n_used, freqs, spec = result
+		# ── R6.33：探针集合谱 Tp 的**波陡门控** ──
+		# 与 LSE / UDP 侧同一套判据（`_tp_hs_bounds`）。此前注释写着
+		# 「集合谱无 tp_edge 门控，贴边值由下游波陡判据兜底」，但下游
+		# steep_min=1/3000 形同虚设，导致 Hs<0.2 m 时 43.2% 的 Tp 精确落在
+		# 谱最低频格点 k=16（18.44 s）。这里在**发布前**就用 Hm0 判一次，
+		# 使 CSV 的 pg_tp_spec_s 与 UDP 看到的是同一套干净值。
+		# 用 Hm0 而非外部 Hs：Hm0 与 Tp 同源、同窗口、同批探针，自洽性最好。
+		if (np.isfinite(tp) and tp > 0.0 and np.isfinite(hm0) and hm0 >= 0.1):
+			_tp_lo_pg, _tp_hi_pg = self._tp_hs_bounds(float(hm0))
+			if not (_tp_lo_pg <= tp <= _tp_hi_pg):
+				rospy.loginfo_throttle(
+					60.0,
+					"[wave][probe_grid] Tp=%.2fs 超出波陡区间 [%.2f,%.2f]"
+					"（Hm0=%.3fm）已抑制",
+					float(tp), _tp_lo_pg, _tp_hi_pg, float(hm0))
+				tp = float("nan")
 		msg = Float32MultiArray()
 		msg.layout.dim = [
 			MultiArrayDimension(label="Hm0_m,Tp_spec_s,Tm_zc_s,n_probes_used,n_probes_total", size=5, stride=5)
@@ -3428,6 +4698,7 @@ class LivoxWaveProcessor:
 			tide_max_z_std=self.tide_max_z_std,
 			pub_params_hs_std=self.pub_params_hs_std,
 			hs_std_clip_sigma=self.hs_std_clip_sigma,
+			sig_max_samples_per_frame=self.sig_max_samples_per_frame,
 		)
 		if hs_sig is not None:
 			self.last_sig_hs_m = float(hs_sig)
@@ -3489,48 +4760,35 @@ class LivoxWaveProcessor:
 			return
 
 		# UDP 有义波高固定采用 SIG 法（时域统计），不使用 ZC 融合值
-		hs_udp = float(snap.hs_sig)
-		any_current_valid = (np.isfinite(snap.tp_spec) or np.isfinite(snap.fft_period_s)
-		                     or np.isfinite(snap.tp_sig_s)
+		# R6.26：Hs = 5 个波高口径（4σ / SIG / ZC-Hm0 / 探针谱-Hm0 / LSE-Hm0）
+		# 的中位数；融合失败（各口径都无新鲜值）时回退到旧的 snap.hs_sig。
+		_hs_fused = self._fuse_hs_from_calibers()
+		hs_udp = (_hs_fused if np.isfinite(_hs_fused) else float(snap.hs_sig))
+		# R6.27：UDP 的 Tp **只用探针谱集合谱峰**（`snap.tp_spec` = `fused_tp_spec`）。
+		# 已删除另外两个候选来源，理由：
+		#   · `snap.fft_period_s`：空间 2D-FFT 谱峰，受 `analyze_grid_enable`
+		#     控制，该参数默认 False（现行方案走探针/LSE，不用 FFT 网格）
+		#     ⇒ 恒为 NaN，永远不可能提供值，纯属死代码。
+		#   · `snap.tp_sig_s`：对 **SIG Hs 时间序列**做 rFFT 得到的主周期，
+		#     它测的是**波高包络的起伏周期**（群波节拍），不是波面周期；
+		#     群周期通常比谱峰周期长 1.2~2 倍，混进 Tp 会让输出系统性偏长。
+		# 保留其字段定义仅供 metrics CSV 诊断，但**不再参与 UDP 决策**。
+		any_current_valid = (np.isfinite(snap.tp_spec)
 		                     or np.isfinite(hs_udp) or np.isfinite(snap.dir_deg))
 		if not any_current_valid:
 			return
-		tp_zc  = snap.tp_spec      # 时间序列 rFFT（ZC 探针融合），物理频带 2.5-20s 已由 ZC 模块保证
-		tp_fft = snap.fft_period_s  # 空间 2D-FFT 谱峰；防御性过滤：剔除非物理值
-		if np.isfinite(tp_fft) and not (2.5 <= tp_fft <= 20.0):
-			tp_fft = float("nan")
-		tp_sig = snap.tp_sig_s      # SIG Hs 时序 rFFT 推断周期
-		if np.isfinite(tp_sig) and not (2.5 <= tp_sig <= 20.0):
-			tp_sig = float("nan")
-		# Hs 动态约束：以 SIG Hs（最可靠来源）为参考，剔除与波高物理不自洽的 Tp 估计
-		# 下界 ≈ 2.4×√Hs（近破碎风浪），上界 ≈ 9.5×√Hs（极平缓涌浪），叠加绝对限制 [2.5, 20] s
+		tp_spec = snap.tp_spec      # 探针谱集合谱峰（Hann+rFFT，跨探针×跨段平均）
+		# 波陡判据（R6.27 由 9.5√Hs 改为深水色散形式，见 _tp_hs_bounds 注释）
 		_tp_lo, _tp_hi = self._tp_hs_bounds(hs_udp)
-		if np.isfinite(tp_zc) and not (_tp_lo <= tp_zc <= _tp_hi):
-			tp_zc = float("nan")
-		if np.isfinite(tp_fft) and not (_tp_lo <= tp_fft <= _tp_hi):
-			tp_fft = float("nan")
-		if np.isfinite(tp_sig) and not (_tp_lo <= tp_sig <= _tp_hi):
-			tp_sig = float("nan")
-		# 优先级决策：
-		#   valid_probes >= 2 → ZC 可信，ZC 优先；ZC 无效则依次尝试 tp_sig / FFT
-		#   valid_probes <  2 → ZC 不可信，FFT 优先，tp_sig 次之，ZC 最后兜底
+		if np.isfinite(tp_spec) and not (_tp_lo <= tp_spec <= _tp_hi):
+			rospy.loginfo_throttle(
+				60.0,
+				"[UDP] Tp=%.2fs 超出波陡区间 [%.2f, %.2f]（Hs=%.2fm）已丢弃",
+				tp_spec, _tp_lo, _tp_hi, hs_udp)
+			tp_spec = float("nan")
 		tp_send = float(self.last_udp_tp_s)  # 默认 hold
-		if snap.valid_probes >= 1:  # R3.4：门 2→1（单探针允许；原 ≥2）
-			# ZC 可信：ZC 优先
-			if np.isfinite(tp_zc):
-				tp_send = tp_zc
-			elif np.isfinite(tp_sig):
-				tp_send = tp_sig
-			elif np.isfinite(tp_fft):
-				tp_send = tp_fft
-		else:
-			# ZC 不可信：FFT 优先，tp_sig 次之，ZC 兜底
-			if np.isfinite(tp_fft):
-				tp_send = tp_fft
-			elif np.isfinite(tp_sig):
-				tp_send = tp_sig
-			elif np.isfinite(tp_zc):
-				tp_send = tp_zc
+		if np.isfinite(tp_spec):
+			tp_send = float(tp_spec)
 		# Bretschneider 兜底：三路 Tp 全无有效值且无历史 hold 时，用经验公式 Tp≈4.43√Hs 估算
 		# 适用于节点刚启动 / ZC 窗口未满 / FFT 密度不足的过渡期，避免 tp_s 输出 0.0
 		if not np.isfinite(tp_send) and np.isfinite(hs_udp) and hs_udp >= 0.1:
@@ -3580,7 +4838,14 @@ class LivoxWaveProcessor:
 				)
 		# FFT-H SNR 门限：FFT 波高过低时方向纯噪声，不写入方向缓冲
 		_fft_h_ok = np.isfinite(snap.fft_height_m) and snap.fft_height_m >= self.fft_dir_snr_min_h
-		dir_raw  = snap.dir_deg  if (np.isfinite(snap.dir_deg) and _fft_h_ok) else float("nan")
+		# R6.26：浪向 = 3 个口径（lse / probe / grad）的圆形中位数，已转成
+		# 「来源方向」（迎浪 180°、随浪 0°）。不再依赖已停用的 FFT 网格路径
+		# snap.dir_deg（analyze_grid_enable 默认 False ⇒ 它恒为 0，导致 UDP
+		# 方向恒发 000）。_fft_h_ok 保留仅作旧路径的诊断。
+		_dir_fused = self._fuse_dir_from_calibers()
+		dir_raw = (_dir_fused if np.isfinite(_dir_fused)
+		           else (snap.dir_deg if (np.isfinite(snap.dir_deg) and _fft_h_ok)
+		                 else float("nan")))
 		# ① 方向 180° 二义性修正：写入缓存前，若新值与当前运行平均相差 >135°，则翻转 180° 再写入
 		# 这来自 FFT 波向的 180° 指向模糊性（波来自 90° 与波来自 270° 在功率谱上全同）
 		if np.isfinite(dir_raw) and self._udp_dir_buf:
@@ -3591,7 +4856,7 @@ class LivoxWaveProcessor:
 			if abs(_diff) > 135.0:
 				dir_raw = (dir_raw + 180.0) % 360.0  # 翻转 180° 使其与历史均值一致
 		# ② 滑动窗口中值平滑：仅将本帧有新鲜测量的值写入缓存，避免 hold 值污染统计
-		tp_fresh  = np.isfinite(tp_zc) or np.isfinite(tp_fft) or np.isfinite(tp_sig)
+		tp_fresh  = np.isfinite(tp_spec)   # R6.27: Tp 单一来源
 		hs_fresh  = np.isfinite(hs_udp)
 		dir_fresh = np.isfinite(dir_raw)
 		if tp_fresh and np.isfinite(tp_send) and tp_send > 0.0:
@@ -3616,6 +4881,8 @@ class LivoxWaveProcessor:
 			_diffs = ((_buf_deg - _ref_deg + 180.0) % 360.0) - 180.0
 			dir_send = float((_ref_deg + float(np.median(_diffs))) % 360.0)
 		# ③ 防突变限速：平滑后仍超过步长时按步长逼近（二次保障）
+		# 记录「平滑后、限速前」的目标值，供 `~udp_dir_debug` 诊断打印
+		dir_smoothed_target = float(dir_send)
 		def _rate_limit(new_val: float, last_val: float, max_step: float) -> float:
 			if max_step <= 0.0 or not np.isfinite(new_val) or not np.isfinite(last_val):
 				return new_val
@@ -3632,6 +4899,25 @@ class LivoxWaveProcessor:
 		if not np.isfinite(tp_send):  tp_send  = 0.0
 		if not np.isfinite(hs_send):  hs_send  = 0.0
 		if not np.isfinite(dir_send): dir_send = 0.0
+		# 方向链路探针（`~udp_dir_debug:=true` 时开启，默认关）：
+		# 三路口径真值 → 融合 → 平滑目标 → 限速后发送值，用于诊断「浪向乱漂」。
+		if getattr(self, "udp_dir_debug", False):
+			try:
+				_dbg = self._caliber_values("dir")
+				rospy.loginfo_throttle(
+					1.0,
+					"[DIRDBG] probe=%s lse=%s grad=%s | fused=%s | buf_n=%d "
+					"target=%.2f | last=%.2f | send=%.2f",
+					("%.2f" % _dbg["dir_probe"]) if "dir_probe" in _dbg else "nan",
+					("%.2f" % _dbg["dir_lse"]) if "dir_lse" in _dbg else "nan",
+					("%.2f" % _dbg["dir_grad"]) if "dir_grad" in _dbg else "nan",
+					("%.2f" % _dir_fused) if np.isfinite(_dir_fused) else "nan",
+					len(self._udp_dir_buf),
+					float(dir_smoothed_target),
+					float(self.last_udp_dir_deg) if np.isfinite(self.last_udp_dir_deg) else float("nan"),
+					float(dir_send))
+			except Exception:
+				pass
 
 		ok = self.udp_sender.send(tp_send, hs_send, dir_send)
 		if ok:
@@ -3641,11 +4927,13 @@ class LivoxWaveProcessor:
 			self.last_udp_dir_deg = float(dir_send)
 			self.last_udp_send_time = rospy.Time.now()
 		# 无论 UDP 是否发送成功，都发布 ROS 话题（供 PlotJuggler 等工具订阅）
+		# R6.32：追加第 4 字段 send_ok，供 UDP 专用 CSV 区分「真正发出」与「失败重试」
 		udp_msg = Float32MultiArray()
 		udp_msg.layout.dim = [
-			MultiArrayDimension(label="tp_s,hs_m,dir_deg", size=3, stride=3)
+			MultiArrayDimension(label="tp_s,hs_m,dir_deg,send_ok", size=4, stride=4)
 		]
-		udp_msg.data = [float(tp_send), float(hs_send), float(dir_send)]
+		udp_msg.data = [float(tp_send), float(hs_send), float(dir_send),
+				1.0 if ok else 0.0]
 		self.pub_wave_udp.publish(udp_msg)
 
 	def _record_snapshot_metrics(self, snap) -> bool:
@@ -3732,9 +5020,39 @@ class LivoxWaveProcessor:
 		return abs((ref_stamp - data_stamp).to_sec()) <= max(0.0, float(slop))
 
 	def _lse_publish_spec(self, _r6, publisher=None, update_calib=True, log_label="lse_spec") -> None:
-		"""R5.9：发布 /wave/lse_spectrum 与标定诊断（由工作线程调用）。"""
+		"""R5.9：发布 /wave/lse_spectrum 与标定诊断（由工作线程调用）。
+
+		R6.31：发布前加**波陡门控**。实测依据（88 679 行 300 s 窗真实 CSV）：
+		  · 现状仅 tp_edge_gate：LSE Tp 有值 62.1%，其中 **19.4% 物理不成立**
+		    （波陡 S = 2πH/(gT²) 超出 [1/3000, 1/7]，如 Hs=0.215 m / Tp=21.8 s
+		     ⇒ S=1/3442，比物理极限还平缓 15%）；
+		  · 加波陡门控后：有值 50.0%，**剩余物理不成立 = 0.0%**，去掉 10 685 个错值。
+		对照实验证明 `rss_norm` **不可用**：成立 vs 不成立的 rss_norm 中位仅差
+		1.08×（3.69e-05 vs 4.01e-05），75.8% 的不成立样本落在成立样本 p10~p90 内，
+		任何阈值都大量误杀（阈值 3e-05 时拦住 26.9% 错值但误杀 39.6% 正常值）。
+		原因见 R6.20：`rss≈0` 是**窄带海面 + 96 参数模型的正常现象**，不是病态指纹。
+		⇒ 用**波陡判据**（与 UDP 侧 `_tp_hs_bounds` 同一套）才真正解决问题。
+		"""
 		if not _r6.get("valid"):
 			return
+		# ── R6.31：波陡门控（Tp 必须与 Hm0 物理自洽）──
+		# 用 LSE 自己的 Hm0 判（自包含），而非外部 Hs —— Hm0 与 Tp 同源同窗口。
+		_tp_v = float(_r6.get("tp_s", float("nan")))
+		_hm0_v = float(_r6.get("hm0_m", float("nan")))
+		if (getattr(self, "lse_spec_tp_steep_gate", True)
+				and np.isfinite(_tp_v) and _tp_v > 0.0
+				and np.isfinite(_hm0_v) and _hm0_v >= 0.1):
+			_lo_s, _hi_s = self._tp_hs_bounds(_hm0_v)
+			if not (_lo_s <= _tp_v <= _hi_s):
+				_r6 = dict(_r6)                      # 不污染调用方的 dict
+				_r6["tp_raw_steep_s"] = _tp_v
+				_r6["tp_s"] = float("nan")
+				_r6["tp_s_interp"] = float("nan")
+				rospy.loginfo_throttle(
+					60.0,
+					"[wave][lse_spec] Tp=%.2fs 超出波陡区间 [%.2f,%.2f]"
+					"（Hm0=%.3fm）已抑制",
+					_tp_v, _lo_s, _hi_s, _hm0_v)
 		publisher = publisher or self.pub_lse_spectrum
 		_m6 = Float32MultiArray()
 		_m6.layout.dim = [
@@ -3796,6 +5114,21 @@ class LivoxWaveProcessor:
 			band_halfwidth=self.lse_spec_band_halfwidth,
 			band_adaptive=self.lse_spec_band_adaptive,
 			sigma_enable=self.lse_spec_sigma_enable,
+			scan_threads=self.lse_spec_scan_threads,
+			dir_cache_enable=self.lse_spec_dir_cache_enable,
+			single_tp=self.lse_spec_single_tp,
+			hm0_level_mode=self.lse_spec_hm0_level_mode,
+			static_remove_cell_m=self.lse_spec_static_remove_cell_m,
+			static_remove_for_fit=self.lse_spec_static_remove_for_fit,
+			point_noise_remove=self.lse_spec_point_noise_remove,
+			nf_max=self.lse_spec_nf_max,
+			tp_edge_gate=self.lse_spec_tp_edge_gate,
+			tp_edge_bins=self.lse_spec_tp_edge_bins,
+			dir_max_rows=self.lse_spec_dir_max_rows,
+			sigma_min_interval_sec=self.lse_spec_sigma_min_interval_sec,
+			fine_scan_halfwidth_deg=self.lse_spec_fine_scan_halfwidth_deg,
+			fine_scan_step_deg=self.lse_spec_fine_scan_step_deg,
+			dir_full_circle=self.lse_spec_dir_full_circle,
 		)
 		while not self._lse_stop.is_set():
 			try:
@@ -3812,6 +5145,11 @@ class LivoxWaveProcessor:
 				_r6 = estimate_lse_spectrum(snap, **estimate_kwargs)
 				self.last_lse_ms = (time.perf_counter() - _t0) * 1000.0
 				self._lse_kept = getattr(self, "_lse_kept", 0) + 1
+				if not _r6.get("valid"):
+					rospy.logwarn_throttle(
+						10.0, "[wave][lse_worker] 无效: fail=%s n=%d span=%.1fs rss=%.3f",
+						str(_r6.get("fail", "?")), int(_r6.get("n_samples", 0)),
+						float(_r6.get("span_sec", 0.0)), float(_r6.get("rss_norm", float("nan"))))
 				rospy.loginfo_throttle(
 					self.log_throttle_sec,
 					"[wave][lse_worker] 单次 %.0f ms, 缓冲 %d 行 span=%.1fs (first=%.2f last=%.2f)",
@@ -3822,6 +5160,44 @@ class LivoxWaveProcessor:
 					with self._noise_model_lock:
 						self._noise_raw_model = raw_model
 				self._lse_publish_spec(_r6)
+				# ── R6.34：同帧 A/B 对照（默认关）──
+				# 在**同一 snap** 上跑相反模式，缓存在此前后保存/恢复以免污染主链。
+				if getattr(self, "lse_spec_dir_ab_enable", False):
+					try:
+						from wave_reconstruction_method_lse_spec import _DIR_CACHE as _DC
+						_bak = dict(_DC)
+						_ab_kw = dict(estimate_kwargs)
+						_ab_kw["dir_full_circle"] = not bool(
+							self.lse_spec_dir_full_circle)
+						_r_ab = estimate_lse_spectrum(snap, **_ab_kw)
+						_DC.clear()
+						_DC.update(_bak)
+						_m_ab = Float32MultiArray()
+						_m_ab.layout.dim = [
+							MultiArrayDimension(
+								label="dir_deg,sigma_deg,hm0_m,tp_s,tm01_s,rss_norm",
+								size=6, stride=6)
+						]
+						_m_ab.data = [
+							float(_r_ab.get("dir_deg", float("nan"))),
+							float(_r_ab.get("sigma_deg", float("nan"))),
+							float(_r_ab.get("hm0_m", float("nan"))),
+							float(_r_ab.get("tp_s", float("nan"))),
+							float(_r_ab.get("tm01_s", float("nan"))),
+							float(_r_ab.get("rss_norm", float("nan"))),
+						]
+						self.pub_lse_spectrum_ab.publish(_m_ab)
+						rospy.loginfo_throttle(
+							30.0,
+							"[wave][lse_ab] 360=%.2f° vs ab(180/360=%.0f)=%.2f° "
+							"rss %.4f/%.4f",
+							float(_r6.get("dir_deg", float("nan"))),
+							360.0 if _ab_kw["dir_full_circle"] else 180.0,
+							float(_r_ab.get("dir_deg", float("nan"))),
+							float(_r6.get("rss_norm", float("nan"))),
+							float(_r_ab.get("rss_norm", float("nan"))))
+					except Exception as _exc:
+						rospy.logwarn_throttle(30.0, "[wave][lse_ab] %s", _exc)
 				if self.noise_shadow_enable and self._noise_shadow_buf is not None:
 					with self._noise_shadow_buffer_lock:
 						shadow_snap = self._noise_shadow_buf.snapshot()

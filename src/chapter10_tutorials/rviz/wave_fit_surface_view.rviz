@@ -42,9 +42,9 @@ Visualization Manager:
       Reference Frame: <Fixed Frame>
       Value: true
     - Class: rviz/PointCloud2
-      Name: Raw Cloud
+      Name: Rotated Cloud (livox_tilted)
       Enabled: true
-      Topic: /livox/lidar
+      Topic: /livox/lidar_rotated
       Queue Size: 10
       Style: Flat Squares
       Size (Pixels): 2
@@ -52,11 +52,11 @@ Visualization Manager:
       Color Transformer: FlatColor
       Color: 255; 92; 92
       Use Fixed Frame: true
-      Alpha: 0.45
+      Alpha: 0.6
       Selectable: true
       Value: true
     - Class: rviz/PointCloud2
-      Name: Compensated Cloud
+      Name: Compensated Cloud (wave_level)
       Enabled: true
       Topic: /livox/lidar_compensated
       Queue Size: 10
@@ -67,20 +67,6 @@ Visualization Manager:
       Color: 80; 220; 140
       Use Fixed Frame: true
       Alpha: 0.8
-      Selectable: true
-      Value: true
-    - Class: rviz/PointCloud2
-      Name: Rotated Cloud
-      Enabled: true
-      Topic: /livox/lidar_rotated
-      Queue Size: 10
-      Style: Flat Squares
-      Size (Pixels): 2
-      Size (m): 0.03
-      Color Transformer: FlatColor
-      Color: 80; 170; 255
-      Use Fixed Frame: true
-      Alpha: 0.95
       Selectable: true
       Value: true
     - Class: rviz/PointCloud2
@@ -109,7 +95,7 @@ Visualization Manager:
   Global Options:
     Background Color: 25; 25; 28
     Default Light: true
-    Fixed Frame: livox_frame
+    Fixed Frame: wave_level
     Frame Rate: 30
   Name: root
   Tools:

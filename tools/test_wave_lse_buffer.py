@@ -40,10 +40,22 @@ class LseFrameBufferTests(unittest.TestCase):
         self.assertGreaterEqual(buf.snapshot()[:, 0].min(), 7.0 - 1e-9)
 
     def test_row_cap_enforced(self):
-        buf = LseFrameBuffer(keep_sec=1000.0, max_rows=10, decim_sec=0.0)
+        # 行数硬顶只在高于 min_frames 保底时才生效（见 LseFrameBuffer.__init__）：
+        # 20 帧 × 4 行 = 80 行，min_frames=3 帧 = 12 行，max_rows=40 → 截到 40 行以内。
+        buf = LseFrameBuffer(keep_sec=1000.0, max_rows=40, decim_sec=0.0,
+                             min_frames=3)
+        for i in range(20):
+            buf.append(float(i), frame(float(i), n=4))
+        self.assertLessEqual(len(buf), 40)
+
+    def test_row_cap_does_not_collapse_below_min_frames(self):
+        # 旧 bug：max_rows 过小会把缓冲压成单帧（span_sec=0 → LSE 全 NaN）。
+        # 现语义：保底 min_frames 帧，宁可超行数上限也不塌陷。
+        buf = LseFrameBuffer(keep_sec=1000.0, max_rows=10, decim_sec=0.0,
+                             min_frames=4)
         for i in range(5):
             buf.append(float(i), frame(float(i), n=4))
-        self.assertLessEqual(len(buf), 10)
+        self.assertGreaterEqual(buf.snapshot().shape[0], 16)
 
     def test_snapshot_columns_and_empty(self):
         buf = LseFrameBuffer()

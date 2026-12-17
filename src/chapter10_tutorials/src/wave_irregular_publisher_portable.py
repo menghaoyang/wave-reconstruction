@@ -1017,6 +1017,20 @@ def main() -> None:
     rot_max_deg = rospy.get_param("~rot_max_deg", [5.0, 5.0, 8.0])
     rot_seed = int(rospy.get_param("~rot_seed", 7))
     rot_each_frame = bool(rospy.get_param("~rot_each_frame", False))
+    # 姿态施加方向约定（与 wave_irregular_publisher.py 一致）：
+    #   sensor：物理正确 —— 船体姿态 R_w 时传感器观测为 p_lidar = R_wᵀ·p_level，
+    #           行向量形式 pts @ R_w，与同时发布的 IMU/角度自洽。
+    #   legacy：历史行为 pts @ R_wᵀ，与发布姿态反向；重建端补偿会双重施加。
+    rot_apply_sense = str(rospy.get_param("~rot_apply_sense", "sensor")).strip().lower()
+    if rot_apply_sense not in ("sensor", "legacy"):
+        rospy.logwarn("[rot] rot_apply_sense=%s 非法，回退为 sensor", rot_apply_sense)
+        rot_apply_sense = "sensor"
+    # 姿态信号形态：legacy=逐帧随机跳变；sine=连续正弦（可复现的平台运动）；
+    # random_walk=有界随机游走。运动矩阵用 sine，避免“跳变噪声”混淆补偿评估。
+    rot_signal_mode = str(rospy.get_param("~rot_signal_mode", "legacy")).strip().lower()
+    rot_sine_amp_deg = rospy.get_param("~rot_sine_amp_deg", [2.0, 2.0, 0.0])
+    rot_sine_freq_hz = rospy.get_param("~rot_sine_freq_hz", [0.05, 0.07, 0.0])
+    rot_walk_step_deg = rospy.get_param("~rot_walk_step_deg", [0.15, 0.15, 0.0])
 
     # ── 背波面参数 ──
     # 控制波面背对 LiDAR 部分的可见性模拟。
@@ -1695,6 +1709,34 @@ def main() -> None:
         rz = float(rng_rot.uniform(-rz_max, rz_max))
         return np.array([rx, ry, rz], dtype=np.float32)
 
+    # 连续姿态状态：sine 模式用固定初相，random_walk 模式用累积游走
+    try:
+        _sine_amp = np.array([float(v) for v in rot_sine_amp_deg], dtype=np.float32)
+        _sine_freq = np.array([float(v) for v in rot_sine_freq_hz], dtype=np.float32)
+        _walk_step = np.array([float(v) for v in rot_walk_step_deg], dtype=np.float32)
+    except Exception:
+        _sine_amp = np.array([2.0, 2.0, 0.0], dtype=np.float32)
+        _sine_freq = np.array([0.05, 0.07, 0.0], dtype=np.float32)
+        _walk_step = np.array([0.15, 0.15, 0.0], dtype=np.float32)
+    _sine_phase = rng_rot.uniform(0.0, 2.0 * math.pi, 3).astype(np.float32)
+
+    def _continuous_rotation(t_rel: float) -> np.ndarray:
+        """按 rot_signal_mode 给出连续姿态角（度）。"""
+        if rot_signal_mode == "sine":
+            val = _sine_amp * np.sin(2.0 * math.pi * _sine_freq * float(t_rel)
+                                     + _sine_phase)
+            return val.astype(np.float32)
+        if rot_signal_mode == "random_walk":
+            noise = rng_rot.normal(0.0, 1.0, 3).astype(np.float32) * _walk_step
+            rot_current[:] = rot_current + noise
+            try:
+                lim = np.array([float(v) for v in rot_max_deg], dtype=np.float32)
+            except Exception:
+                lim = np.array([5.0, 5.0, 8.0], dtype=np.float32)
+            rot_current[:] = np.clip(rot_current, -lim, lim)
+            return rot_current.astype(np.float32)
+        return _sample_rotation()
+
     def _apply_rotation(pts: np.ndarray, deg: np.ndarray) -> np.ndarray:
         """对点云应用 Z-Y-X 欧拉角旋转。
 
@@ -1723,7 +1765,12 @@ def main() -> None:
             ],
             dtype=np.float32,
         )
-        return (pts @ R.T).astype(np.float32)
+        if rot_apply_sense == "legacy":
+            # 历史行为：pts @ R_wᵀ，与下面发布的角度方向相反
+            return (pts @ R.T).astype(np.float32)
+        # sensor：船体姿态 R_w 时传感器观测为 p_lidar = R_wᵀ·p_level，
+        # 行向量形式即 p_lidar_row = p_level_row @ R_w，与发布的角度自洽。
+        return (pts @ R).astype(np.float32)
 
     # ── 主循环：以 rate_hz 频率生成并发布点云 ──
     if phase_lock_to_start:
@@ -1784,8 +1831,10 @@ def main() -> None:
             _pitch = -math.degrees(math.atan(float(_sx0[0]) * rot_response_gain))
             _roll = math.degrees(math.atan(float(_sy0[0]) * rot_response_gain))
             rot_current = np.array([_roll, _pitch, 0.0], dtype=np.float32)
-        elif rot_enable and (rot_each_frame or rot_current is None):
-            rot_current = _sample_rotation()
+        elif rot_enable and (rot_each_frame or rot_current is None
+                             or rot_signal_mode in ("sine", "random_walk")):
+            # 连续模式每帧都更新；legacy 模式按 rot_each_frame 决定是否重采
+            rot_current = _continuous_rotation(t - t0)
         if random_sampling:
             if resample_each_frame:
                 xs_flat, ys_flat = _sample_points(rng_sample, n_points)

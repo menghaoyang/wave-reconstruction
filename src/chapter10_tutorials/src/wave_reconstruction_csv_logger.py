@@ -474,7 +474,9 @@ class CsvLogger:
         self._write_row(self.series_writer, row)
 
     def _on_gen_height(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -489,7 +491,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_gen_h13(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -505,7 +509,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_height(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -525,7 +531,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_hm0(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -540,7 +548,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_h_sig(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -556,7 +566,9 @@ class CsvLogger:
 
     def _on_recon_hs_std(self, msg: Float32MultiArray) -> None:
         """标准差法 Hs=4σ：/wave/params_hs_std = [Hs_4sigma_m, sigma_m, tide_m, n_points]。"""
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -574,7 +586,9 @@ class CsvLogger:
 
     def _on_recon_hs_ts(self, msg: Float32MultiArray) -> None:
         """时间序列法 Hs=4σ：/wave/params_hs_ts = [Hs_4sigma_ts_m, sigma_ts_m, n_probes, span_sec]。"""
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -595,7 +609,9 @@ class CsvLogger:
 
         仅记录第 0 列（已修正值），与 4σ 原始值对照即可看出孔径修正量。
         """
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -611,7 +627,9 @@ class CsvLogger:
 
     def _on_recon_hs_zc_cal(self, msg: Float32MultiArray) -> None:
         """ZC H1/3 口径修正：/wave/params_hs_zc_cal = [Hs_h13_cal_m, Hs_h13_raw_m, c_int, ...]。"""
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -627,7 +645,9 @@ class CsvLogger:
 
     def _on_recon_hs_tdsig(self, msg: Float32MultiArray) -> None:
         """时域 SIG：/wave/params_hs_tdsig = [Hs_tdsig_m, A_sig_m, sigma_m, ...]。"""
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -642,7 +662,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_h13(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -657,7 +679,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_gen_period(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -672,7 +696,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_period(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -687,7 +713,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_tp_fft(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -702,7 +730,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_tp_zc(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -717,7 +747,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_gen_dir(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -732,7 +764,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_dir(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -747,7 +781,9 @@ class CsvLogger:
         self._maybe_save_plot()
 
     def _on_recon_tide(self, msg: Float32MultiArray) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         if msg is None or not msg.data:
             return
@@ -865,7 +901,9 @@ class CsvLogger:
         return fused_x, fused_y
 
     def _maybe_save_plot(self, force: bool = False) -> None:
-        if not self.plot_enable:
+        # 序列落盘与绘图解耦：关掉绘图不应打断 CSV 记录（该耦合曾让整张
+        # 精度表全为 NaN，见 R6.13 运动矩阵事故）。
+        if not self.plot_enable and self.series_writer is None:
             return
         now = time.time()
         if (not force) and (now - self.last_plot_ts < max(0.5, self.plot_period_sec)):

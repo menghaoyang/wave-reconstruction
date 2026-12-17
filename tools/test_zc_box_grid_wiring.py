@@ -18,7 +18,8 @@ class GridWiringTests(unittest.TestCase):
         st = BoxSeriesStore()
         st.append_frame(1.0, np.array([0.0, 4.0]), np.array([0.0, 0.0]),
                         np.array([1.0, 2.0]))
-        centers, series, degraded = resolve_grid_probe_sets(st, [(0.0, 0.0), (4.0, 0.0)])
+        centers, series, degraded, _keys = resolve_grid_probe_sets(
+            st, [(0.0, 0.0), (4.0, 0.0)])
         self.assertEqual(centers.shape, (2, 2))
         self.assertEqual(len(series), 2)
         self.assertFalse(degraded)
@@ -26,12 +27,12 @@ class GridWiringTests(unittest.TestCase):
     def test_legacy_centers_are_ignored_when_store_present(self):
         st = BoxSeriesStore()
         st.append_frame(1.0, np.array([0.0]), np.array([0.0]), np.array([1.0]))
-        centers, _, _ = resolve_grid_probe_sets(st, [(99.0, 99.0)])
+        centers, _, _, _ = resolve_grid_probe_sets(st, [(99.0, 99.0)])
         np.testing.assert_allclose(centers, [[0.0, 0.0]])
 
     def test_empty_store_returns_empty_sets_not_nan(self):
         st = BoxSeriesStore()
-        centers, series, degraded = resolve_grid_probe_sets(st, [(0.0, 0.0)])
+        centers, series, degraded, _keys = resolve_grid_probe_sets(st, [(0.0, 0.0)])
         self.assertEqual(centers.shape[0], 0)
         self.assertEqual(series, [])
         self.assertFalse(degraded)

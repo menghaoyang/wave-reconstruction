@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 from wave_truth import (circular_diff, dense_area_h13, dense_area_sigma4,
-                        regression_slope, true_dual_peaks)
+                        dense_probe_h13, regression_slope, true_dual_peaks)
 
 
 def monochromatic(amplitude=0.5, wavelength=100.0, period=8.0, direction=45.0):
@@ -35,6 +35,27 @@ class MonochromaticTruthTests(unittest.TestCase):
                                grid_n=5, x_min=-1, x_max=1, y_min=-1, y_max=1)
         self.assertLess(h13, 1.0)                       # 中位序列被抹平
         self.assertAlmostEqual(s4, 2.0 * math.sqrt(2.0) * 0.5, delta=0.05)
+
+
+class ProbeTruthTests(unittest.TestCase):
+    def test_probe_h13_uses_same_operator_order_as_fused_zc(self):
+        # Same-frequency orthogonal components create spatial interference.
+        # The estimator computes H1/3 at each probe and then fuses; taking an
+        # area-median series first is a different, attenuated observable.
+        comps = [(0.20, 5.0, 3.6, 0.0, 0.2),
+                 (0.20, 5.0, 3.6, 90.0, 1.1)]
+        probe = dense_probe_h13(comps, 600.0, duration=300.0,
+                                x_min=-3.0, x_max=3.0,
+                                y_min=-3.0, y_max=3.0, grid_n=5)
+        area = dense_area_h13(comps, 600.0, duration=300.0,
+                              x_min=-3.0, x_max=3.0,
+                              y_min=-3.0, y_max=3.0, grid_n=5)
+        self.assertGreater(probe, area)
+
+    def test_probe_and_area_truth_coincide_for_uniform_wave(self):
+        comps = monochromatic(amplitude=0.3, wavelength=1.0e9)
+        self.assertAlmostEqual(dense_probe_h13(comps, 600.0),
+                               dense_area_h13(comps, 600.0), places=10)
 
 
 class CircularDiffTests(unittest.TestCase):

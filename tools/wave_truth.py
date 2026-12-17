@@ -85,6 +85,24 @@ def dense_area_h13(components, end_time, duration=300.0, dt=0.05,
                            min_period=min_period, max_period=max_period)
 
 
+def dense_probe_h13(components, end_time, duration=300.0, dt=0.05,
+                    x_min=-3.0, x_max=3.0, y_min=-3.0, y_max=3.0, grid_n=5,
+                    min_period=2.5, max_period=25.0):
+    """逐空间位置求 H1/3 后取中位数，与 ZC 探针融合算子的顺序一致。
+
+    ``H1/3(median_xy(eta))`` 与 ``median_xy(H1/3(eta))`` 不可交换；
+    前者是 ``dense_area_h13`` 的面积合成序列口径，后者才是逐探针 ZC 的配对真值。
+    """
+    surface, _, _ = dense_surface(components, end_time, duration=duration, dt=dt,
+                                  x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max,
+                                  grid_n=grid_n)
+    values = [time_domain_h13(row, dt, min_period=min_period, max_period=max_period)
+              for row in surface]
+    values = [float(value) for value in values
+              if value is not None and math.isfinite(value)]
+    return float(statistics.median(values)) if values else None
+
+
 def dense_area_sigma4(components, end_time, duration=300.0, dt=0.05,
                       x_min=-3.0, x_max=3.0, y_min=-3.0, y_max=3.0, grid_n=5):
     """逐点 4·std 的面积平均（Hm0 型真值）。"""

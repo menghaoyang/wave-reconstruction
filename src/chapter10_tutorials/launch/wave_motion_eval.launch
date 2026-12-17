@@ -1,0 +1,104 @@
+<launch>
+  <!-- ================================================================ -->
+  <!-- wave_motion_eval.launch                                          -->
+  <!-- 平台运动 + 动态补偿 十口径精度评估（单 master 直连路径）            -->
+  <!--                                                                  -->
+  <!-- 生成端不在此 launch 内：由 tools/run_motion_matrix.sh 用            -->
+  <!--   rosrun chapter10_tutorials wave_irregular_publisher.py          -->
+  <!-- 启动（同一 master、/livox/lidar + /wave/rot_angles 直连），         -->
+  <!-- 这样 A/B/C 三态可只改客户端参数，评估侧完全不变。                    -->
+  <!--                                                                  -->
+  <!-- 三态定义（由 runner 传入）：                                       -->
+  <!--   A stationary      rot_enable=false,  rot_compensate_enable=false -->
+  <!--   B motion_nocomp   rot_enable=true,   rot_compensate_enable=false -->
+  <!--   C motion_comp     rot_enable=true,   rot_compensate_enable=true  -->
+  <!-- 波形分量、采样种子、丢点/噪声设置三态严格一致，构成配对比较。        -->
+  <!-- ================================================================ -->
+
+  <arg name="csv_prefix" default="wave_motion" />
+  <arg name="x_min" default="-3.1" />
+  <arg name="x_max" default="3.1" />
+  <arg name="probe_grid_nx" default="3" />
+  <arg name="probe_grid_ny" default="3" />
+  <arg name="zc_probe_radii" default="1.0" />
+  <arg name="zc_max_period" default="25.0" />
+  <arg name="zc_probe_centers" default="" />
+  <arg name="zc_smooth_window" default="3" />
+  <arg name="zc_smooth_window_sec" default="0.0" />
+  <arg name="zc_extrema_interp_enable" default="true" />
+  <arg name="rot_compensate_enable" default="true" />
+  <!-- 姿态输入：运动矩阵用生成端自己发布的 /wave/rot_angles。
+       注意该话题名虽为 angles，实际类型是 sensor_msgs/Imu（orientation 四元数已填），
+       因此 rot_msg_type 必须为 imu；若写成 float32multiarray 会收不到任何消息，
+       补偿静默失效且点云与服务端话题名不一致。 -->
+  <arg name="rot_topic" default="/wave/rot_angles" />
+  <arg name="rot_msg_type" default="imu" />
+  <arg name="imu_attitude_source" default="orientation" />
+  <!-- 时间同步：/wave/rot_angles 是无 header 的 Float32MultiArray，无法与带 header
+       的点云做 ApproximateTimeSynchronizer 配对（allow_headerless 只适用于两边都无
+       header）。本矩阵姿态为 0.05~0.07 Hz 慢变正弦，异步取最新值就足够准确。 -->
+  <arg name="rot_sync_enable" default="false" />
+  <!-- 零位标定：生成端发布绝对姿态，再扣启动均值会留下基准偏移；
+       正弦姿态周期 ~20 s 远长于启动 600 帧，均值不为零，故关闭。 -->
+  <arg name="imu_zero_enable" default="false" />
+  <arg name="dir_lse_buf_max" default="12000" />
+  <arg name="pose_tf_enable" default="true" />
+
+  <!-- 1) 重建端：便携式波场无 -15° 固定变换 ⇒ rotation_deg=0 -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction.launch">
+    <arg name="rviz_enable" value="false" />
+    <arg name="reconstruction_method" value="fft" />
+    <arg name="rotation_deg" value="0.0" />
+    <arg name="x_min" value="$(arg x_min)" />
+    <arg name="x_max" value="$(arg x_max)" />
+    <arg name="y_min" value="$(arg x_min)" />
+    <arg name="y_max" value="$(arg x_max)" />
+    <arg name="zc_probe_grid_nx" value="$(arg probe_grid_nx)" />
+    <arg name="zc_probe_grid_ny" value="$(arg probe_grid_ny)" />
+    <arg name="zc_probe_radii" value="$(arg zc_probe_radii)" />
+    <arg name="zc_max_period" value="$(arg zc_max_period)" />
+    <arg name="zc_probe_centers" value="$(arg zc_probe_centers)" />
+    <arg name="zc_smooth_window" value="$(arg zc_smooth_window)" />
+    <arg name="zc_smooth_window_sec" value="$(arg zc_smooth_window_sec)" />
+    <arg name="zc_extrema_interp_enable" value="$(arg zc_extrema_interp_enable)" />
+    <arg name="rot_compensate_enable" value="$(arg rot_compensate_enable)" />
+    <arg name="rot_topic" value="$(arg rot_topic)" />
+    <arg name="rot_msg_type" value="$(arg rot_msg_type)" />
+    <arg name="imu_attitude_source" value="$(arg imu_attitude_source)" />
+    <arg name="rot_sync_enable" value="$(arg rot_sync_enable)" />
+    <arg name="imu_zero_enable" value="$(arg imu_zero_enable)" />
+    <arg name="pose_tf_enable" value="$(arg pose_tf_enable)" />
+    <arg name="sig_enable" value="true" />
+    <arg name="zc_enable" value="true" />
+    <arg name="udp_enable" value="false" />
+    <arg name="udp_camera_bridge_enable" value="false" />
+    <arg name="record_enable" value="false" />
+    <arg name="foxglove_enable" value="false" />
+    <arg name="hs_apod_enable" value="false" />
+    <arg name="zc_h13_cal_enable" value="false" />
+    <arg name="temporal_enable" value="false" />
+    <arg name="ror_enable" value="false" />
+    <arg name="sor_enable" value="false" />
+    <arg name="mcf_enable" value="false" />
+    <arg name="zc_probe_adaptive_enable" value="false" />
+    <arg name="zc_probe_min_points" value="1" />
+    <arg name="min_points" value="1" />
+    <arg name="tide_min_points" value="1" />
+    <arg name="sig_probe_min_points" value="1" />
+    <arg name="dir_lse_buf_max" value="$(arg dir_lse_buf_max)" />
+  </include>
+
+  <!-- 2) 评估端 + 51 列口径 CSV（真值取生成端的 /wave/params_gen） -->
+  <include file="$(find chapter10_tutorials)/launch/wave_reconstruction_eval.launch">
+    <arg name="gen_enable" value="false" />
+    <arg name="wave_enable" value="false" />
+    <arg name="method" value="fft" />
+    <arg name="eval_mode" value="full" />
+    <arg name="est_topic" value="/wave/params" />
+    <arg name="eval_gen_use_params" value="false" />
+    <arg name="enable_eval_node" value="true" />
+    <arg name="enable_csv_logger" value="true" />
+    <arg name="enable_eval_plots" value="false" />
+    <arg name="csv_prefix" value="$(arg csv_prefix)" />
+  </include>
+</launch>

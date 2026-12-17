@@ -23,10 +23,14 @@
   <arg name="zc_enable" default="true" />
 
   <!-- 空间与几何预处理：
-    - x_min/x_max：下游处理前的 x 方向裁剪范围。
-    - rotation_deg：固定安装倾角，由 tf2 静态变换发布并用于点云旋转。 -->
-  <arg name="x_min" default="30.0" />
-  <arg name="x_max" default="200.0" />
+    - x_min/x_max：下游处理前的 x 方向裁剪范围。默认 -inf/+inf = 不裁剪（全视场）；
+      需要限定时显式给出，如 x_min:=2.0 x_max:=100.0。
+    - rotation_deg：静态安装纵倾角（绕 Y 轴），由 tf2 静态变换发布并用于点云旋转；
+      现场实测 Livox pitch 中位数约 40.16°，故默认 40.16。动态纵摇/横摇由 IMU 话题（rot_topic，默认
+      /wit/imu）实时补偿。若上电后发现旋转方向相反（水平面反而被愈抬/愈压），改
+      成 -40.16 即可。 -->
+  <arg name="x_min" default="-inf" />
+  <arg name="x_max" default="inf" />
   <!-- y 方向裁剪：默认 NaN = 不裁剪（与历史行为一致）。拟合域尺寸扫描需要方域
        （如 12×12 m）时必须显式给出（生成端保证 y 以 0 为中心），否则 y 会沿用
        点云全宽，域就不是方的。 -->
@@ -42,23 +46,38 @@
   <arg name="sig_local_expected_band_online_freeze_drift_thresh" default="0.03" />
   <arg name="sig_local_expected_band_online_unfreeze_window_sec" default="180.0" />
   <arg name="sig_local_expected_band_online_unfreeze_drift_thresh" default="0.06" />
-  <!-- Fixed tilt measured from the Livox IMU pitch median. -->
+  <!-- 静态纵倾补偿：两路 IMU 实测 Livox pitch 中位数 40.16°（绕 Y 轴） -->
   <arg name="rotation_deg" default="40.16" />
 
   <!-- 旋转同步/补偿开关：
     - rot_compensate_enable：在处理端应用输入旋转补偿。
     - rot_sync_enable：按节点实现与旋转话题/时间进行同步。
-    - rot_topic：姿态输入话题（默认 /wit/imu）。
+    - rot_topic：姿态输入话题（默认 /livox/imu，Livox 驱动由雷达内置 IMU 发布）。
     - rot_msg_type：姿态消息类型（auto/imu/float32multiarray）。
+    - rot_compensate_frame：补偿矩阵口径。sensor=完整姿态 M=R_static·R_imu（与 IMU 同体、
+      倾角大时必须用这个）；tilt=历史口径，仅用 roll/pitch 欧拉角（IMU 近似水平安装时用）。
+    - imu_attitude_source：姿态来源。auto=有 orientation 就用、否则互补滤波；
+      Livox 的 /livox/imu 不带 orientation，会用 gyro+accel 互补滤波在线估计。
+    - imu_attitude_kp/ki：互补滤波重力校正增益（波浪频段由陀螺主导，重力只做慢速修正）。
     - image_sync_enable：兼容保留参数（A阶段不再将 image_name 纳入同步触发）。
     - image_name_topic：图片名异步订阅话题（默认 /wave/image_name）。 -->
   <arg name="rot_compensate_enable" default="true" />
   <arg name="rot_sync_enable" default="true" />
   <arg name="rot_sync_slop" default="0.16" />
-  <arg name="rot_topic" default="/wit/imu" />
+  <arg name="rot_topic" default="/livox/imu" />
   <arg name="rot_msg_type" default="imu" />
+  <arg name="rot_compensate_frame" default="sensor" />
+  <arg name="imu_attitude_source" default="auto" />
+  <arg name="imu_attitude_kp" default="0.2" />
+  <arg name="imu_attitude_ki" default="0.0" />
+  <arg name="imu_attitude_accel_tolerance" default="2.5" />
   <arg name="imu_zero_enable" default="true" />
-  <arg name="imu_zero_init_samples" default="100" />
+  <!-- 姿态零位标定：先丢弃 imu_zero_warmup_samples 帧让 Mahony 互补滤波收敛
+       （从单位四元数起步，需数秒），再取 imu_zero_init_samples 帧的**中位数**。
+       ⚠ 不要用“姿态稳定”（极差<阈值）作固化条件：船一直在摇，永远不满足，
+       实测 1800 帧仍未收敛，compensated 根本不发布。 -->
+  <arg name="imu_zero_warmup_samples" default="1200" />
+  <arg name="imu_zero_init_samples"   default="600" />
   <arg name="imu_zero_from_imu_only" default="true" />
   <!-- 固定倾角/动态位姿/杠杆臂补偿使用 ROS TF（tf2_ros + tf.transformations）：
        - 固定倾角发布为静态变换 tilt_frame -> lidar_frame；
@@ -102,9 +121,13 @@
       默认监听 192.168.100.51:1234，相机端通过 UDP 推送图片名后写入 /wave/image_name。
       若现场无相机源，可改为 false；CSV 中 image_name 列在无消息时记录为 "N/A"。
     - udp_camera_ip/udp_camera_port：UDP 监听地址与端口。
+      ⚠ R6.24：默认由 192.168.100.51 改为 **0.0.0.0**（监听全网卡）。
+      原因：192.168.100.51 在本机并不存在（本机为 192.168.1.101 / 10.168.1.101），
+      原默认值会让 bind() 直接失败、节点启动即报错。实测现场相机在 10.168.1.197，
+      正向 10.168.1.101:1234 推包（tcpdump 可见），但此前无进程监听。
     - udp_camera_buffer_size：单次接收缓冲区大小（字节）。 -->
   <arg name="udp_camera_bridge_enable" default="true" />
-  <arg name="udp_camera_ip" default="192.168.100.51" />
+  <arg name="udp_camera_ip" default="0.0.0.0" />
   <arg name="udp_camera_port" default="1234" />
   <arg name="udp_camera_buffer_size" default="1024" />
 
@@ -113,11 +136,29 @@
     - udp_target_ip/udp_target_port：目标接收端地址与端口。
     - udp_send_period：发送周期（秒）。 -->
   <arg name="udp_enable" default="true" />
-  <arg name="udp_target_ip" default="192.168.30.152" />
+  <!-- 现场上位机固定 192.168.30.152；不要改成 .158（HAP 侧地址） -->
+  <arg name="udp_target_ip" default="192.168.30.151" />
   <arg name="udp_target_port" default="1234" />
   <arg name="udp_send_period" default="1.0" />
   <arg name="udp_tp_smooth_window"  default="30" />
   <arg name="udp_dir_smooth_window" default="30" />
+  <!-- R6.26/R6.27：UDP 三个量的**多口径融合**口径。
+       Hs = 5 个波高口径（4σ / SIG / ZC-Hm0 / 探针谱-Hm0 / LSE-Hm0）的中位数；
+       Tp = **只用探针谱集合谱峰**（fused_tp_spec）；
+       dir = 3 个浪向口径（lse / probe / grad）的**等权圆形中位数**，
+             输出语义为「迎浪 180°、随浪 0°」（== 传播方向本身）。
+       udp_caliber_fresh_sec：口径值超过此秒数视为陈旧而剔除。 -->
+  <arg name="udp_caliber_fresh_sec"     default="60.0" />
+  <!-- R6.33：浪向融合的**离群门限**（°）。
+       实测：`/wave/probe_dir` 在小波高时近乎随机（Hs≈0.14 m 下连续输出
+       7.7° → −73.5° → 73.2° → −115.9° → 104.7° → −85.0° …），而它曾被当作
+       mod180 口径的“参考分支” ⇒ 整条浪向链路被拖乱，UDP dir 以 5°/s 持续
+       爬升（0→75→25→6→117→…）。现改为：参考分支用「自己上一次发送值」
+       （唯一有物理连续性的量），并剔除偏离参考超过此角度的口径。
+       浪向不可能在 1 s 内真的转 45° 以上。<= 0 关闭（不推荐）。 -->
+  <arg name="udp_dir_gate_deg"           default="45.0" />
+  <!-- 方向链路诊断：1 Hz 打印三路口径真值 → 融合 → 平滑 → 限速后发送值。 -->
+  <arg name="udp_dir_debug"              default="false" />
   <!-- Hs 物理上限（m）：超过此值强制截断，世界最大有记录有义波高约 20m -->
   <arg name="hs_max_m"                   default="20.0" />
   <!-- Hs 超上限时的回退值（m）：视为噪点驱动后输出此保守默认值 -->
@@ -158,6 +199,196 @@
   <arg name="hs_apod_min_span_frac" default="0.9" />
   <!-- R4.2：dir_lse 序列缓冲上限（36 点/帧长跑防无界增长；默认与代码一致） -->
   <arg name="dir_lse_buf_max" default="20000" />
+  <!-- LSE / dir_lse 逐帧抽稀口径：**每平方米保留点数**（现场要求 10 点/m²）。
+       必要理由：真实 Livox 单帧可达 2.4 万点，而 LSE 缓冲按行数封顶；
+       不抽稀时行数上限会把时间窗压成**单帧**，span 恒为 0，
+       /wave/lse_spectrum 与 /wave/dir_lse 永远不会出有效解（现场实测）。
+       目标点数 = 本值 × 本帧被占用的 1m² 格数（现场实测 ≈ 111~112 格），
+       再用 lse_max_points_per_frame 与行数预算封顶。
+       封顶不可取消：单帧覆盖 ~100×100 m ⇒ 10 点/m² 折 10 万点，
+       已超单帧原生 2.4 万点，不封顶等于不抽稀，时间窗又被压回单帧。
+       R6.21 由 10.0 改为 1.0：112 格 × 1 点/m² = **112 点/帧**（这是一个上限，
+       实际由行预算封顶，见 lse_max_rows_total）。 -->
+  <arg name="lse_points_per_m2"         default="1.0" />
+  <arg name="lse_max_points_per_frame"  default="1200" />
+
+  <!-- ============================================================
+       与论文仿真对齐的口径参数（R5.9 五口径矩阵，此前散落在 run_round*.sh
+       的 `rosparam set` 里，实机启动脚本不执行 ⇒ 实机长期用代码默认值）。
+       今后这些参数一律写死在 launch，由启动脚本自动带入，不再依赖脚本。
+
+       R5.9 脚本 run_round5_9_matrix.sh 第 148–159 行原文：
+         min_points 1 / min_points_soft 1 / tide_min_points 1 / sig_probe_min_points 1
+         probe_grid_spec_level_mode variance / probe_grid_spec_window hann
+         probe_grid_spec_tapers 1
+         lse_spec_enable true  / dir_lse_enable false / lse_spec_sigma_enable false
+         lse_spec_period 20.0  / lse_spec_window_sec 120.0
+         lse_spec_dir_window_sec 90.0 / lse_spec_scan_step_deg 6.0
+         lse_spec_dir_decim_hz 2.0 / dir_lse_buf_max 12000
+         grad_dir_enable true / zc_probe_dir_enable true / lse_inline_fallback false
+         probe_grid_period $GRID_PERIOD
+       其中 dir_lse 关闭是必须的：论文 §3.7 明确 dir_lse 与 lse_spectrum
+       内核相同，同一输入算两次会拖垮整链（R5.3 实测 0.08 Hz）。
+       ============================================================ -->
+  <!-- 点数门限：稀疏点云下全部降到 1（仿真口径） -->
+  <arg name="min_points"              default="1" />
+  <arg name="min_points_soft"         default="1" />
+  <arg name="sig_probe_min_points"    default="1" />
+  <!-- SIG 幅值窗口的逐帧随机降采样上限：实测 402→4.1 ms/帧，且无偏（偏差≤0.8%）。
+       0 = 不降采样（保留全量 720 万点排序，仅用于校对）。 -->
+  <arg name="sig_max_samples_per_frame" default="200" />
+  <arg name="probe_grid_min_points"   default="1" />
+  <!-- 集合谱口径：variance + Hann + 单锥度（R5.0 起固定；窗函数名非时长） -->
+  <arg name="probe_grid_spec_level_mode" default="variance" />
+  <arg name="probe_grid_spec_window"     default="hann" />
+  <arg name="probe_grid_spec_tapers"     default="1" />
+  <!-- 集合谱段长（秒）。0.0 = 用 zc_window_sec（自适应；R5.3 原语义 seg_sec≈295）。
+       谱收敛硬门 = 0.70×seg_sec，故现场不能把段长设得比探针有效跨度还长。 -->
+  <arg name="probe_grid_seg_sec"         default="0.0" />
+  <!-- LSE 谱：开启（5 波高 / 2 周期 / 3 浪向里的第 5、第 2、第 1 口径来源）。
+       dir_lse 必须关闭——它的信息已由 lse_spectrum 的 dir_deg/sigma_deg 覆盖。 -->
+  <arg name="lse_spec_enable"           default="true" />
+  <arg name="dir_lse_enable"            default="false" />
+  <arg name="lse_spec_sigma_enable"     default="false" />
+  <arg name="lse_spec_period"           default="20.0" />
+  <!-- R6.25：LSE 谱窗由 120 改为 **300 s**，与其他口径（4σ/SIG/梯度/ZC）同窗。
+       必须同窗的理由：实测 120 s 窗下 LSE Tp 变异达 66.8%（P5~P95 = 2.36~13.95 s），
+       与探针谱/LSE 的谱峰周期不可比。
+       注：此前该值由 start_wave_livox.sh 用 lse_spec_window_sec:=300.0 覆盖；
+       现按「启动脚本不负责传参」的要求，把生产值**固化在 launch 默认值**里，
+       脚本只负责按顺序启动。 -->
+  <arg name="lse_spec_window_sec"       default="300.0" />
+  <arg name="lse_spec_dir_window_sec"   default="90.0" />
+  <arg name="lse_spec_scan_step_deg"    default="6.0" />
+  <!-- R6.22：第二遍角度细化（替代串行黄金分割）。原 _golden 在全量行上串行跑
+       ~13 次 lstsq（实测 1.8 s）；改后在 th0±halfwidth 内铺 ~21 个点并行求
+       RSS + 抛物线插值：步长 0.15° ⇒ 插值精度 ~0.02°（优于原 tol=0.1°），
+       21 点/4 线程 ≈ 6 轮等效 ⇒ 约 2× 加速，且仍用全量行保精度。
+       最低点落到细网格端点时自动回退黄金分割（防粗扫偏差过大）。 -->
+  <arg name="lse_spec_fine_scan_halfwidth_deg" default="1.5" />
+  <arg name="lse_spec_fine_scan_step_deg"      default="0.30" />
+  <!-- R6.22：σ_θ 降频。它只是**不确定度诊断量**，而跨窗 bootstrap 占单次估计
+       的 66%（实测 13.73 s 中 9.1 s）。按本间隔复用上轮值；0 = 每次都算。
+       ⚠ 注意：下面 lse_spec_sigma_enable 目前是 **false**（只发主浪向、不要
+       不确定度），σ 自举本就不跑，所以本参数只在打开 sigma_enable 时生效。 -->
+  <arg name="lse_spec_sigma_min_interval_sec"  default="60.0" />
+  <arg name="lse_spec_dir_decim_hz"     default="2.0" />
+  <arg name="lse_inline_fallback"       default="false" />
+  <!-- LSE 谱 Hm0 能量口径（R5.14）：
+       variance = 用 m0 = var(z) − rss/n 定标（推荐）
+       spec     = 用 m0 = Σ(a²+b²)/2（旧行为，频率网格病态时严重虚高）
+       实测合成正弦（真值 Hm0=0.849）：spec 给 13.99/6.07/2.96（偏大 2~16 倍），
+       variance 给 0.779/0.824/0.805（误差 −8.2%/−2.9%/−5.1%）。
+       现场症状同样是 Hm0 在 10→354 m 间跳、rss 却只有 0.10~0.15。 -->
+  <arg name="lse_spec_hm0_level_mode"   default="variance" />
+  <!-- R6.15：LSE 静海 Hm0 崩溃修复。能量口径不再用「空间×时间池方差」，
+       改为「按 (x,y) 分格后各格**时间**方差的中位数」（与 4σ 的 median(σ_i)
+       同口径），分格边长由此控制（m）。
+       根因：补偿后点云上叠着一个静态空间面（残余倾斜/安装角误差），实测整帧
+       z_std=0.236 m，而真波 σ 只有 0.052 m ⇒ 静海时静态项占池方差 94%，
+       LSE Hm0 被顶到 +400%，且与 4σ 的相关系数为 −0.434（报的不是波）。
+       0 = 退回旧的池方差口径（仅 A/B 对照用）。 -->
+  <arg name="lse_spec_static_remove_cell_m" default="1.0" />
+  <!-- R6.16：静态面是否也从**拟合输入**中除去。分离实验（tools/exp_lse_hm0_tp.py）：
+       只倾斜 1° 时 Tp 16 -> 2.72 s、θ 45 -> 137°，而 m0 比值仍 0.98 ⇒ Tp/θ 崩溃
+       是“静态面进了拟合”，不是能量口径问题。开。 -->
+  <arg name="lse_spec_static_remove_for_fit" default="true" />
+  <!-- R6.16：扣除单点激光测距噪声方差。LSE 只保留 ~14 个单点/帧（无空间平均），
+       探针 4σ 先对每格数十~数百点求均值 ⇒ 静海时噪声占 LSE m0 的 2/3。
+       估计法：逐帧平面拟合残差（自由度 n-3）+ 跨帧中位；实测估出 0.042 m，
+       真值 0.044 m。开。 -->
+  <arg name="lse_spec_point_noise_remove" default="true" />
+  <!-- R6.16：Stage-B 频率网格上限（治病态）。LSE 靠空间相位 k=ω²/g 分辨频率，
+       视场 s 跳 42 m 时 Δf 可分辨 ≈0.19 Hz，而 df=1/300=0.0033 ⇒ 设计矩阵列
+       近共线（代码早先实测 cond~8e15、rank 82/96）。实测：不封顶时**无噪无倾斜
+       的理想数据** Tp 也会崩成 3.87 s；nf=60 时 16.16 s（真值 16）。 -->
+  <arg name="lse_spec_nf_max" default="60" />
+  <!-- R6.19：谱峰贴带边时不发布 Tp。谱峰落在第一个/最后一个频点时 1/f 只是
+       带边值：高频边 = 1/fmax = 2.0 s（现场多次 2.20/2.22 s）、低频边 =
+       1/fmin = 33.3 s（2026-11-21 会话实测中位就是 33.33 s），都是“没找到真峰”
+       的无信息输出。贴边时 tp_s/tp_s_interp 置 NaN，原值存 tp_raw_s。
+       tp_edge_bins = 两端各多少 bin 算贴边；nf_max=60 时 2 个 bin 对应
+       低频到 T≈26.5 s、高频到 T≈2.07 s，不会误杀 20~25 s 的长涌。 -->
+  <arg name="lse_spec_tp_edge_gate" default="true" />
+  <arg name="lse_spec_tp_edge_bins" default="2" />
+  <!-- R6.32：LSE Tp 的波陡门控（与 UDP 侧 `_tp_hs_bounds` 同一套判据）。
+       实测：仅 tp_edge_gate 时有值 Tp 中 19.4% 物理不成立（波陡 S 超出
+       [1/3000, 1/7]，如 Hs=0.215 m / Tp=21.8 s ⇒ S=1/3442）；开启后剩余不成立
+       = 0%，覆盖率 62.1% → 50.0%。同时已证 `rss_norm` 不能当判据（成立 vs
+       不成立的中位仅差 1.08×、75.8% 重叠）。 -->
+  <arg name="lse_spec_tp_steep_gate" default="true" />
+  <!-- R6.34：LSE 方向扫描/输出是否放开到 **0~360°**（true，默认）。
+       false 则回到旧的 0~180°（mod180）。旧的 180° 是**代码限制**，
+       不是物理二义：深水色散 k=ω²/g 非线性，θ 与 θ+180° 不会在多频上
+       同时匹配（实测：真值 45° ⇒ 反向 RSS 是最小值的 340 倍）。
+       语义：输出即传播方向 —— 迎浪（波从船首 +X 来）= 180°，随浪 = 0°。
+       置 false 可一键回归旧行为做 A/B。 -->
+  <arg name="lse_spec_dir_full_circle" default="true" />
+  <!-- R6.34：同帧 A/B 对照。开启后在**同一 snap** 上再跑一次相反模式，
+       结果发到 `/wave/lse_spectrum_ab` → CSV 列 `lse_dir_ab_deg`。
+       这是唯一能做到「同帧、同输入、只差模式」的严格对比：
+       离线回放 bag 无法复现在线绝对值（`/livox/lidar_clean` 是未 tilt、
+       未 IMU 补偿的原始点云），两次不同时间的真机会话又无法排除海况变化。
+       代价：单次 LSE 时间翻倍。**仅验证用，默认关**。 -->
+  <arg name="lse_spec_dir_ab_enable" default="false" />
+  <!-- R6.20：方向（Stage-A）层限行（<=0 关闭，**默认关闭**）。方向层未知量只有
+       2×48=96 个，而 `_design` 的 lstsq 是 O(N·p²)；`_blocks_mean` 保留整帧，
+       所以 dir 层行数 = 帧数 × 每帧点数，随 rows_total 线性膨胀——474 点/帧时
+       方向层占单次 LSE 的 99.4%（123.49 s vs 限行后 4.92 s）。
+       ❗但**默认必须关**：静海下静态面主导（现场实测 x 向残余斜率 3.77°，
+       远大于波面），θ 的 RSS 面近乎平坦，任何子采样都会让 θ 乱跳：
+         不限行 47.8° / 限 2000 行 175.5° / 限 1000 行 33.9°
+       帧内均匀抽点也救不回来。真实 Hs≥1.0 的 5 个方向 bag 上则完全无害
+       （175.1/4.8/45.0/90.2/134.8 全对）。故仅作 A/B 开关保留。 -->
+  <arg name="lse_spec_dir_max_rows" default="0" />
+  <!-- Stage B 时间块抽取频率。1 Hz 时 Tp 失真（实测 9.1s 被报成 4.39s），
+       必须 ≥2 Hz 才能与 _lse_decim_sec(0.5 s) 对齐。 -->
+  <arg name="lse_spec_decim_hz"        default="2.0" />
+  <!-- LSE 拟合优度门限 rss_norm（残差方差比，rss/zz）。
+       仿真纯波面下 rss_norm ≈ 0.001–0.05（模型解释 95%+ 方差），门限 0.6 合理。
+       实机实测 rss_norm = 0.85–0.94（模型只解释 6–15%）：真实海面含噪声、
+       非线性、非平稳与传感器误差，方向仍可由 RSS 最低点定位，但全带线性拟合
+       的解释率天然低于仿真。默认放宽到 1.0（不拦截），有效性由 rss_norm 字段
+       本身报告，供下游按质量过滤。 -->
+  <arg name="lse_spec_rss_invalid"      default="1.0" />
+  <!-- LSE 加速（实测：cProfile 显示 95% 时间在 Stage A 的 43 次方向扫描 lstsq）。
+       并行：lstsq 底层 BLAS 释放 GIL，线程可并行（4 线程实测 0.81→0.59 s）。
+       缓存：θ 是慢变量，缓存上轮方向后只扫 ±6 步长扇区；最低点落在扇区边缘时
+       自动退回全扫，不会把方向锁死。缓存 120 s 失效。
+       ⚠️ 不要用 lstsq → 正规方程替换：设计矩阵秩亏（cond~8e15），已证伪。 -->
+  <arg name="lse_spec_scan_threads"     default="4" />
+  <arg name="lse_spec_dir_cache_enable" default="true" />
+  <!-- 单 Tp 口径：true 时 LSE 谱只报全带 argmax（tp_s）与抛物线插值，
+       跳过双带/自适应带计算（CSV 的 tp_wind_lse_s/tp_swell_lse_s 为 NaN）。 -->
+  <arg name="lse_spec_single_tp"        default="true" />
+  <arg name="grad_dir_enable"           default="true" />
+  <arg name="zc_probe_dir_enable"       default="true" />
+  <!-- 探针阵列测向的质量门限。1 m 级基线下互相关峰很浅（实测 corr 0.21~0.36），
+       原硬编码 min_corr=0.25 会把一半以上时次判为无解，故默认降到 0.15。
+       min_span_sec 从 120 s 降到 90 s：探针序列有效跨度常不足 120 s。
+       注意：min_corr 过低会把噪声当信号，建议不低于 0.10。 -->
+  <arg name="zc_probe_dir_min_corr"     default="0.15" />
+  <arg name="zc_probe_dir_min_span_sec" default="90.0" />
+  <!-- 集合谱估计节流周期（R5.9 用 $GRID_PERIOD；默认 20 s 对齐 lse_spec_period） -->
+  <arg name="probe_grid_period"         default="20.0" />
+
+  <!-- 总行数预算：真正决定 LSE 单次耗时的量。每帧预算 = 本值 / 帧数上限。
+       帧数上限 = (lse_keep_sec / lse_decim_sec) + 8
+                 = ((max(300, dir_lse_window_sec) + 10) / (1/lse_spec_dir_decim_hz)) + 8
+                 = 310 / 0.5 + 8 = **628 帧**。
+       ⚠ R6.21 用户指定 50000 行 ⇒ 50000 / 628 = **79 点/帧**（不是 112）。
+         若要真正跑到「1 点/m² × 112 格 = 112 点/帧」，行预算需 ≥ 112×628 =
+         **70 336**。二者取小，所以当前密度口径 112 不生效，行预算先封顶。
+       R6.20 实测（Hs=2.0 bag，Tp/浪向与点数无关，只有 Hm0 受益）：
+           14 点/帧( 9000 行) → Hm0 −13.4%，单次 2.33 s
+           100 点/帧        → −4.2%， 16.34 s
+          474 点/帧(300000 行)→ −1.2%， 127.8 s
+       方向层（θ 扫描）占 99.4% 的 CPU，故耗时随行数超线性。
+       lse_spec_period=20 s，79 点/帧的实测耗时见报告 R6.21。
+       0 = 不限制（不推荐：会饿死 /wave/lse_spectrum）。 -->
+  <arg name="lse_max_rows_total"        default="50000" />
+  <!-- 旧接口：> 0 时直接按固定点数抽稀（覆盖上面的密度口径）；0 = 用密度口径 -->
+  <arg name="lse_points_per_frame" default="0" />
   <!-- ZC 零上跨 H1/3 口径修正：H1/3 = mean(top-1/3 trough-to-crest) 对本谱型
        （有限条等能量谱线、非高斯）本征地偏低 ⇒ top-1/3 均值 / 4σ = c_int。
        c_int **随海况单调上升**（Hs 越小 ⇒ 相对带宽越大 ⇒ 越偏离 Rayleigh）：
@@ -191,19 +422,49 @@
   <arg name="record_enable" default="true" />
   <arg name="record_save_csv" default="true" />
   <arg name="record_save_bag" default="true" />
-  <!-- 每次启动自动创建带时间戳的子目录，防止重启后 bag 分片序号归零覆盖旧数据
-       路径格式：<record_csv_path/record_bag_path 的父目录>/YYYY-MM-DD_HHMMSS/<文件名> -->
+  <!-- R6.35：落盘改为「**按天建目录 + 每 60 min 一个文件**」。
+       路径格式：<记录路径的父目录>/YYYY-MM-DD/<prefix>_YYYYMMDD_HHMM[_partNNN].<ext>
+       例：
+         ~/wave_data/csv/2026-12-01/wave_reconstruction_metrics_20261201_0800.csv
+         ~/wave_data/csv/2026-12-01/wave_estimators_20261201_0800_part000.csv
+         ~/wave_data/bag/2026-12-01/wave_reconstruction_lidar_20261201_0800.bag
+       段起点按「本地午夜 + 整数倍」对齐，默认 3600 s 即整点换文件；
+       服务连续运行跨午夜时会自动切到新的一天目录。
+       段内仍按行数/体积（estimators_csv_max_rows_per_file / max_file_mb，
+       bag 按 record_bag_split_duration）继续切 part，即「所有文件都滚动保存」。 -->
+  <arg name="record_segment_sec" default="3600.0" />
   <arg name="record_session_subdir_enable" default="true" />
-  <!-- 旧 session 自动清理策略（两个条件同时满足才删除，0 表示不限）：
-       session_keep_count: 保留最新的 N 个 session（0=不限）
-       session_keep_days : 保留最近 D 天内的 session（0.0=不限）
-       建议：销售展示设置session_keep_days=7（保眆7天） -->
+  <!-- session_tag 仍保留给日志/诊断标识用；R6.35 起它**不再决定目录名**
+       （目录已改由「段的日期」决定，跨天自动切换，无需节点间协调）。 -->
+  <arg name="session_tag" default="$(optenv WAVE_SESSION_TAG)" />
+  <!-- BAG 动态保留：最多保留 30 天，并始终尽量保留 100 GB 可用空间。
+       当容量不足时，优先删除最旧完整自然日；当前日期与 .active 分片受保护。 -->
   <arg name="record_session_keep_count" default="0" />
-  <arg name="record_session_keep_days" default="60.0" />
-  <arg name="record_csv_path" default="$(env HOME)/wave_data/wave_reconstruction_metrics.csv" />
-  <arg name="record_bag_path" default="$(env HOME)/wave_data/wave_reconstruction_lidar.bag" />
-  <arg name="record_cloud_topic" default="/livox/lidar_record_1hz" />
-  <arg name="record_cloud_hz" default="1.0" />
+  <arg name="record_session_keep_days" default="365.0" />
+  <arg name="record_bag_keep_days" default="30.0" />
+  <arg name="record_bag_free_target_gb" default="100.0" />
+  <!-- metrics/detail/UDP 等 CSV 固定保留 30 天。 -->
+  <arg name="record_csv_keep_days" default="30.0" />
+  <!-- bag 切片：本机 2TB 盘，30 min/片（原 10 min）减少碎片与文件数 -->
+  <arg name="record_bag_split_enable" default="true" />
+  <arg name="record_bag_split_duration" default="1800" />
+  <!-- R6.25：bag 与 CSV 分目录归档。实际路径 = <本路径的父目录>/<session_tag>/<文件名>，
+       所以 bag 存到 ~/wave_data/bag/<session>/*.bag，
+            metrics 存到 ~/wave_data/csv/<session>/*.csv，
+       十口径 CSV 同理（见 estimators_csv_output_dir）。
+       分开的理由：bag 体量极大（单个会话可达数十 GB），与 CSV 混放导致
+       目录无法快速定位、也不能对 CSV 单独做 rsync/归档。 -->
+  <arg name="record_csv_path" default="$(env HOME)/wave_data/csv/wave_reconstruction_metrics.csv" />
+  <arg name="record_bag_path" default="$(env HOME)/wave_data/bag/wave_reconstruction_lidar.bag" />
+  <!-- 录 bag 用的点云话题与频率。
+       ★ 现场要求：录包不降频、不录零值填充。
+       `/livox/lidar_clean` = 去 (0,0,0) 填充、未旋转、未裁剪、全速 10 Hz，
+       由回调入口直接发布（不经主循环队列，所以不会像原来的
+       `/livox/lidar_record_1hz` 那样被主循环帧率卡到 4.9 Hz）。
+       原 `/livox/lidar_record_1hz` 已删除。
+       bag 体积可减约 40%（去掉零值填充），离线复算只需再做同样的 x/y 裁剪与旋转。 -->
+  <arg name="record_cloud_topic" default="/livox/lidar_clean" />
+  <arg name="record_cloud_hz" default="10.0" />
   <arg name="record_bag_topic" default="$(arg record_cloud_topic)" />
   <arg name="csv_sync_enable" default="true" />
   <arg name="csv_sync_slop" default="0.5" />
@@ -218,6 +479,35 @@
   <arg name="csv_sync_require_model" default="false" />
   <arg name="record_csv_flush_interval" default="0.2" />
   <arg name="record_csv_flush_count" default="20" />
+
+  <!-- 十口径滚动 CSV（论文口径：5 波高 + 2 周期 + 3 浪向）：
+    独立节点订阅各 /wave/* 话题，按固定节拍落盘宽表，便于离线评估与口径对照。
+    - estimators_csv_enable：总开关。
+    - estimators_csv_rate_hz：写盘节拍（每拍一个样本，各口径取最新有效值）。
+    - estimators_csv_output_dir：数据根目录，与其下 YYYY-MM-DD_HHMMSS 会话子目录。
+    - estimators_csv_max_rows_per_file / max_file_mb：滚动分片阈值。
+      本机数据盘 2TB：单片上限提到 2GB / 500 万行，减少分片数与文件碎片。
+    - estimators_csv_fresh_timeout_sec：判定某链路"新鲜"的时限。 -->
+  <arg name="estimators_csv_enable" default="true" />
+  <arg name="estimators_csv_rate_hz" default="1.0" />
+  <arg name="estimators_csv_output_dir" default="$(env HOME)/wave_data/csv" />
+  <arg name="estimators_csv_max_rows_per_file" default="5000000" />
+  <arg name="estimators_csv_max_file_mb" default="2048.0" />
+  <arg name="estimators_csv_fresh_timeout_sec" default="30.0" />
+  <arg name="estimators_csv_udp_enable" default="true" />
+  <arg name="estimators_csv_udp_min_interval_sec" default="0.9" />
+  <!-- R6.36：AISStream 实时船位。IMO 1052098 = CM SHANG HAI / MMSI 477306800。
+       API key 只从本机文件读，不进 rosparam/CSV：
+       ~/.config/wave/aisstream_api_key（权限 0600）。没有 key 时 bridge 软退出，
+       不影响其他节点；CSV AIS 字段按 NaN/age=-1/valid=0 记录。 -->
+  <arg name="aisstream_enable" default="true" />
+  <arg name="aisstream_target_mmsi" default="477306800" />
+  <arg name="aisstream_api_key_file" default="$(env HOME)/.config/wave/aisstream_api_key" />
+  <arg name="aisstream_output_topic" default="/wave/ais_target" />
+  <arg name="ais_fresh_timeout_sec" default="180.0" />
+  <!-- 2TB 盘：不按数量淘汰，按 365 天保留 -->
+  <arg name="estimators_csv_session_keep_count" default="0" />
+  <arg name="estimators_csv_session_keep_days" default="30.0" />
   <arg name="publish_error" default="false" />
   <arg name="publish_diagnostics" default="false" />
   <arg name="publish_debug_stats" default="false" />
@@ -279,12 +569,30 @@
   <!-- 梯度浪向：原始点云模式（逐点邻域拟合，绕开插值网格）与邻域半径 -->
   <arg name="grad_dir_use_raw" default="true" />
   <arg name="grad_dir_nb_radius" default="1.5" />
+  <!-- 结构张量参与点数上限：等间隔降采样，避免 Livox 单帧 2.4 万点造成 O(N²) 耗时/OOM；0=不限制 -->
+  <arg name="grad_dir_max_points" default="500" />
+  <!-- 每点参与平面拟合的邻居数上限（高密度点云下防止逐点 lstsq 耗时失控；0=不限制） -->
+  <arg name="grad_dir_max_neighbors" default="64" />
+  <!-- 结构张量**计算**降频(s)。0=每帧都算。实测单帧 63~81 ms，10 Hz 占 65~80% 单核；
+       张量按 300 s 窗累加，2 Hz(0.5 s) 仍有 600 帧参与，统计无差别。
+       区别于 grad_dir_period（只管发布节流，不省计算）。 -->
+  <arg name="grad_dir_min_interval_sec" default="0.5" />
+  <!-- ZC 计算节流(s)。ZC 为 300 s 窗统计量，按分析帧率(≈3 Hz)重算实测单次
+       200~300 ms，占单核 60~90%。发布到期时会强制刷新，不影响数据鲜度。 -->
+  <arg name="zc_update_period" default="1.0" />
+  <!-- 分析（stage B）频率上限 Hz。stage B 按“丢旧保新”只处理最新帧，而输入是
+       10 Hz，不设上限时会吃满单核（单帧变便宜只会让频率升高）。所有口径都是
+       300 s 窗统计量，1 Hz 更新无损。0 = 不限制（旧行为）。 -->
+  <arg name="analysis_max_hz" default="1.0" />
+  <!-- 诊断：周期性采样各线程 Python 栈以定位 CPU 热点（默认关） -->
+  <arg name="perf_stack_dump_enable" default="false" />
   <!-- ZC 周期搜索频带：2.5~20s 对应海浪主频范围；rFFT 物理硬门与此一致 -->
   <arg name="zc_min_period" default="2.5" />
   <arg name="zc_max_period" default="20.0" />
   <arg name="zc_smooth_window" default="3" />
   <arg name="zc_smooth_window_sec" default="0.0" />
-  <arg name="zc_extrema_interp_enable" default="false" />
+  <arg name="zc_extrema_interp_enable" default="true" />
+  <arg name="zc_smooth_max_support_frac" default="0.10" />
   <!-- ZC 探针半径与最小点数：半径扩大至 3/6m 以适配稀疏点云；min_points 降至 2 -->
   <arg name="zc_probe_min_points" default="2" />
   <!-- 探针阵列：3×3 不重叠（9m 域每盒 3×3m，方形盒半边长 1.5m 恰好铺满） -->
@@ -296,6 +604,37 @@
   <arg name="zc_probe_partition" default="grid" />
   <!-- 探针自适应半径：点云稀疏时根据点密度自动计算兜底半径，追加到备选列表 -->
   <arg name="zc_probe_adaptive_enable" default="true" />
+  <!-- 固定栅格探针（现场口径，默认开启）：
+       盒心 = origin + (i+0.5)*step，**由几何先验给定、与点云内容无关**，
+       因此探针中心固定在网格中心、永不漂移（历史做法是从首帧点云反推中心
+       并永久固化，首帧稀疏时会把坏中心写死——这正是“探针中心”问题的根因）。
+       区域 x∈[0,100] m、y∈[-50,50] m，1×1 m 栅格 ⇒ 100×100 = 10000 个格心。
+       - zc_box_decim_sec：每盒样本时间抽稀（波浪周期 3~25 s，1 s 满足 Nyquist）
+       - zc_box_max_probes：融合参与盒数上限。**0 = 不限制**（现场要求：不设上限，
+         让所有命中格都参与，才能给 probe_dir 提供足够多的正交基线）。
+         代价：下游每探针 FFT 与 O(n²) 测向，探针数从 16 增到 ~57 时主循环变慢。 -->
+  <arg name="zc_box_grid_enable" default="true" />
+  <arg name="zc_box_step_m"     default="1.0" />
+  <arg name="zc_box_origin_x"   default="0.0" />
+  <arg name="zc_box_origin_y"   default="-50.0" />
+  <arg name="zc_box_x_min"      default="0.0" />
+  <arg name="zc_box_x_max"      default="100.0" />
+  <arg name="zc_box_y_min"      default="-50.0" />
+  <arg name="zc_box_y_max"      default="50.0" />
+  <!-- 每盒样本时间抽稀（秒）。1.0 → 0.5（R5.16）：
+       ZC 的 `zc_smooth_window=3` 是 3 个**样本**的中值窗，不是固定物理时长。
+       抽稀 1 s 时该窗覆盖 3 s；实测处理频率 1 Hz 会让 H1/3 偏低 −10%、
+       0.5 Hz 偏低 −37%（合成波面量化）。降到 0.5 s 后同样 3 个样本只覆盖
+       1.5 s，等效采样率翻倍，H1/3 偏差回落到 −1% 量级。
+       代价：每盒序列长 2 倍（内存与逐探针 FFT 时间 2 倍）。 -->
+  <arg name="zc_box_decim_sec"  default="0.5" />
+  <arg name="zc_box_p_max"      default="0.5" />
+  <arg name="zc_box_max_probes" default="0" />
+  <!-- 连续 N 帧无点即注销该格（0=不注销）。
+       取 200（≈130 s，与 zc_window_sec 同量级）：值太小（如 20 帧≈13 s）时，
+       边缘格一旦抖动就丢全部历史，逐探针序列长度永久停在 40 左右，
+       达不到谱估计所需样本数 ⇒ params_zc/params_hs_ts 永不发布（现场实测）。 -->
+  <arg name="zc_box_drop_after" default="200" />
   <!-- ZC 探针中心坐标（字符串格式 "x1,y1;x2,y2;..."，空则自动定位到点云中值）
        ★ 船艏LiDAR安装场景强烈建议手动指定近端（10~40m）探针，避免远端姿态残差放大波高。
        示例（x=30~40m近端密集区）：zc_probe_centers="30.0,0.0;35.0,0.0;40.0,0.0" -->
@@ -312,10 +651,10 @@
   <arg name="zc_h_upper_env_blend_severe" default="0.85" />
   <!-- false：跳过逐探针 FFT（Hm0_spec/Tp_spec），只保留时域 H1/3、Tp_zc、Tm，
        Hm0 由集合谱提供；省 144 次 FFT（约 ZC 的 1/4），代价是失去逐探针谱诊断 -->
-  <arg name="zc_probe_spec_enable" default="false" />
+  <arg name="zc_probe_spec_enable" default="true" />
   <!-- ZC Hm0 输出：与集合谱 Hm0 冗余（= 集合谱 Hm0 × 高海况包络比），默认关闭；
        关闭时 params_zc[2] 置 NaN；集合谱本身仍计算（包络门限 + probe_grid 来源） -->
-  <arg name="zc_hm0_enable" default="false" />
+  <arg name="zc_hm0_enable" default="true" />
   <!-- 时间序列法 Hs = 4σ：σ 为探针 η(t) 的逐探针时间标准差中值（物理上无条件 = √m0，
        不受主波长 vs 视场尺度约束），发往 /wave/params_hs_ts = [Hs_4sigma_ts_m, sigma_ts_m, n_probes, span_sec]。
        zc_hs_ts_detrend=true 时先做线性去趋势，抑制窗口内水位漂移对 σ 的放大。 -->
@@ -327,15 +666,27 @@
        双峰谱下 argmax 只给一个 Tp（通常落到更高的涌浪峰），风浪峰会丢失，故分带取峰：
        tp_dual_split_period > 0 时按该周期硬分带；= 0 时取两主峰间最深谷底自动分带。
        tp_dual_min/max_period = 0 时沿用 zc_min/zc_max_period。 -->
-  <arg name="tp_dual_enable"       default="true" />
+  <!-- 集合谱双带 Tp（/wave/params_tp_dual）：现场只报单 Tp 时关闭。
+       单 Tp 由 probe_grid_params 的第 2 项（pg_tp_spec_s）给出。 -->
+  <arg name="tp_dual_enable"       default="false" />
   <arg name="tp_dual_min_period"   default="0.0" />
   <arg name="tp_dual_max_period"   default="0.0" />
   <arg name="tp_dual_split_period" default="0.0" />
   <arg name="stage_b_demean_enable" default="true" />
   <arg name="stage_b_detrend_enable" default="false" />
-  <arg name="publish_stage_b_input" default="true" />
-  <arg name="stage_b_input_topic" default="/livox/lidar_stage_b_input" />
-  <arg name="publish_stage_b_sigzc" default="true" />
+  <!-- 点云链路精简（仅保留必要发布）：
+       · /livox/lidar            雷达原始（含零值填充）—— 驱动发，不归我们控制
+       · /livox/lidar_clean      去零值+全速 10 Hz ← 录 bag 用
+       · /livox/lidar_rotated    静态 60° 旋转后（8 Hz，主循环上限）
+       · /livox/lidar_compensated 静态+动态补偿（摆平，各估计器实际输入）
+       · /livox/lidar_stage_b_sigzc B 段实际输入（验收用）
+       已关闭：/livox/lidar_xfiltered（与 rotated 同点数，仅差一个旋转）
+                /livox/lidar_stage_b_input（与 sigzc 几乎同）
+                /livox/lidar_record_1hz（已删除） -->
+  <arg name="publish_xfiltered"      default="false" />
+  <arg name="publish_stage_b_input"  default="false" />
+  <arg name="stage_b_input_topic"    default="/livox/lidar_stage_b_input" />
+  <arg name="publish_stage_b_sigzc"  default="true" />
   <!-- 方法三：半径离群点剔除（ROR）——空中孤立噪点邻居少，水面点密集；在 MAD 之后执行 -->
   <arg name="ror_enable" default="true" />
   <arg name="ror_radius_m" default="1.5" />
@@ -403,8 +754,14 @@
     <param name="rot_sync_slop" value="$(arg rot_sync_slop)" />
     <param name="rot_topic" value="$(arg rot_topic)" />
     <param name="rot_msg_type" value="$(arg rot_msg_type)" />
+    <param name="rot_compensate_frame" value="$(arg rot_compensate_frame)" />
+    <param name="imu_attitude_source" value="$(arg imu_attitude_source)" />
+    <param name="imu_attitude_kp" value="$(arg imu_attitude_kp)" />
+    <param name="imu_attitude_ki" value="$(arg imu_attitude_ki)" />
+    <param name="imu_attitude_accel_tolerance" value="$(arg imu_attitude_accel_tolerance)" />
     <param name="imu_zero_enable" value="$(arg imu_zero_enable)" />
     <param name="imu_zero_init_samples" value="$(arg imu_zero_init_samples)" />
+    <param name="imu_zero_warmup_samples" value="$(arg imu_zero_warmup_samples)" />
     <param name="imu_zero_from_imu_only" value="$(arg imu_zero_from_imu_only)" />
     <param name="bow_heave_enable" value="$(arg bow_heave_enable)" />
     <param name="bow_distance_m" value="$(arg bow_distance_m)" />
@@ -460,6 +817,9 @@
     <param name="udp_target_ip" value="$(arg udp_target_ip)" />
     <param name="udp_target_port" value="$(arg udp_target_port)" />
     <param name="udp_send_period" value="$(arg udp_send_period)" />
+    <param name="udp_caliber_fresh_sec" value="$(arg udp_caliber_fresh_sec)" />
+    <param name="udp_dir_gate_deg" value="$(arg udp_dir_gate_deg)" />
+    <param name="udp_dir_debug" value="$(arg udp_dir_debug)" />
     <param name="udp_tp_smooth_window"  value="$(arg udp_tp_smooth_window)" />
     <param name="udp_dir_smooth_window" value="$(arg udp_dir_smooth_window)" />
     <param name="hs_max_m"                    value="$(arg hs_max_m)" />
@@ -495,6 +855,13 @@
     <param name="record_session_subdir_enable" value="$(arg record_session_subdir_enable)" />
     <param name="record_session_keep_count" value="$(arg record_session_keep_count)" />
     <param name="record_session_keep_days" value="$(arg record_session_keep_days)" />
+    <param name="record_bag_keep_days" value="$(arg record_bag_keep_days)" />
+    <param name="record_bag_free_target_gb" value="$(arg record_bag_free_target_gb)" />
+    <param name="record_csv_keep_days" value="$(arg record_csv_keep_days)" />
+    <param name="session_tag" value="$(arg session_tag)" />
+    <param name="record_bag_split_enable" value="$(arg record_bag_split_enable)" />
+    <param name="record_bag_split_duration" value="$(arg record_bag_split_duration)" />
+    <param name="record_segment_sec" value="$(arg record_segment_sec)" />
     <param name="record_csv_path" value="$(arg record_csv_path)" />
     <param name="record_bag_path" value="$(arg record_bag_path)" />
     <param name="record_cloud_topic" value="$(arg record_cloud_topic)" />
@@ -554,6 +921,53 @@
     <param name="prefilter_dirty_mad_score_threshold" value="$(arg prefilter_dirty_mad_score_threshold)" />
     <param name="prefilter_dirty_history_size" value="$(arg prefilter_dirty_history_size)" />
     <param name="dir_lse_buf_max" value="$(arg dir_lse_buf_max)" />
+    <param name="lse_points_per_m2" value="$(arg lse_points_per_m2)" />
+    <param name="lse_max_points_per_frame" value="$(arg lse_max_points_per_frame)" />
+    <param name="lse_max_rows_total" value="$(arg lse_max_rows_total)" />
+    <param name="lse_points_per_frame" value="$(arg lse_points_per_frame)" />
+    <!-- 论文 R5.9 口径固化（原 run_round*.sh 的 rosparam set 已全部迁入） -->
+    <param name="min_points" value="$(arg min_points)" />
+    <param name="min_points_soft" value="$(arg min_points_soft)" />
+    <param name="sig_probe_min_points" value="$(arg sig_probe_min_points)" />
+    <param name="sig_max_samples_per_frame" value="$(arg sig_max_samples_per_frame)" />
+    <param name="probe_grid_min_points" value="$(arg probe_grid_min_points)" />
+    <param name="probe_grid_spec_level_mode" value="$(arg probe_grid_spec_level_mode)" />
+    <param name="probe_grid_spec_window" value="$(arg probe_grid_spec_window)" />
+    <param name="probe_grid_spec_tapers" value="$(arg probe_grid_spec_tapers)" />
+    <param name="probe_grid_seg_sec" value="$(arg probe_grid_seg_sec)" />
+    <param name="probe_grid_period" value="$(arg probe_grid_period)" />
+    <param name="lse_spec_enable" value="$(arg lse_spec_enable)" />
+    <param name="dir_lse_enable" value="$(arg dir_lse_enable)" />
+    <param name="lse_spec_sigma_enable" value="$(arg lse_spec_sigma_enable)" />
+    <param name="lse_spec_period" value="$(arg lse_spec_period)" />
+    <param name="lse_spec_window_sec" value="$(arg lse_spec_window_sec)" />
+    <param name="lse_spec_decim_hz" value="$(arg lse_spec_decim_hz)" />
+    <param name="lse_spec_hm0_level_mode" value="$(arg lse_spec_hm0_level_mode)" />
+    <param name="lse_spec_static_remove_cell_m" value="$(arg lse_spec_static_remove_cell_m)" />
+    <param name="lse_spec_static_remove_for_fit" value="$(arg lse_spec_static_remove_for_fit)" />
+    <param name="lse_spec_point_noise_remove" value="$(arg lse_spec_point_noise_remove)" />
+    <param name="lse_spec_nf_max" value="$(arg lse_spec_nf_max)" />
+    <param name="lse_spec_tp_edge_gate" value="$(arg lse_spec_tp_edge_gate)" />
+    <param name="lse_spec_tp_edge_bins" value="$(arg lse_spec_tp_edge_bins)" />
+    <param name="lse_spec_tp_steep_gate" value="$(arg lse_spec_tp_steep_gate)" />
+    <param name="lse_spec_dir_full_circle" value="$(arg lse_spec_dir_full_circle)" />
+    <param name="lse_spec_dir_ab_enable" value="$(arg lse_spec_dir_ab_enable)" />
+    <param name="lse_spec_dir_max_rows" value="$(arg lse_spec_dir_max_rows)" />
+    <param name="lse_spec_dir_window_sec" value="$(arg lse_spec_dir_window_sec)" />
+    <param name="lse_spec_scan_step_deg" value="$(arg lse_spec_scan_step_deg)" />
+    <param name="lse_spec_fine_scan_halfwidth_deg" value="$(arg lse_spec_fine_scan_halfwidth_deg)" />
+    <param name="lse_spec_fine_scan_step_deg" value="$(arg lse_spec_fine_scan_step_deg)" />
+    <param name="lse_spec_sigma_min_interval_sec" value="$(arg lse_spec_sigma_min_interval_sec)" />
+    <param name="lse_spec_dir_decim_hz" value="$(arg lse_spec_dir_decim_hz)" />
+    <param name="lse_inline_fallback" value="$(arg lse_inline_fallback)" />
+    <param name="lse_spec_rss_invalid" value="$(arg lse_spec_rss_invalid)" />
+    <param name="lse_spec_scan_threads" value="$(arg lse_spec_scan_threads)" />
+    <param name="lse_spec_dir_cache_enable" value="$(arg lse_spec_dir_cache_enable)" />
+    <param name="lse_spec_single_tp" value="$(arg lse_spec_single_tp)" />
+    <param name="grad_dir_enable" value="$(arg grad_dir_enable)" />
+    <param name="zc_probe_dir_enable" value="$(arg zc_probe_dir_enable)" />
+    <param name="zc_probe_dir_min_corr" value="$(arg zc_probe_dir_min_corr)" />
+    <param name="zc_probe_dir_min_span_sec" value="$(arg zc_probe_dir_min_span_sec)" />
     <param name="zc_window_sec" value="$(arg zc_window_sec)" />
     <param name="publish_min_fill" value="$(arg publish_min_fill)" />
     <param name="publish_min_mean" value="$(arg publish_min_mean)" />
@@ -563,11 +977,18 @@
     <param name="publish_soft_used" value="$(arg publish_soft_used)" />
     <param name="grad_dir_use_raw" value="$(arg grad_dir_use_raw)" />
     <param name="grad_dir_nb_radius" value="$(arg grad_dir_nb_radius)" />
+    <param name="grad_dir_max_points" value="$(arg grad_dir_max_points)" />
+    <param name="grad_dir_max_neighbors" value="$(arg grad_dir_max_neighbors)" />
+    <param name="grad_dir_min_interval_sec" value="$(arg grad_dir_min_interval_sec)" />
+    <param name="zc_update_period" value="$(arg zc_update_period)" />
+    <param name="analysis_max_hz" value="$(arg analysis_max_hz)" />
+    <param name="perf_stack_dump_enable" value="$(arg perf_stack_dump_enable)" />
     <param name="zc_min_period" value="$(arg zc_min_period)" />
     <param name="zc_max_period" value="$(arg zc_max_period)" />
     <param name="zc_smooth_window" value="$(arg zc_smooth_window)" />
     <param name="zc_smooth_window_sec" value="$(arg zc_smooth_window_sec)" />
     <param name="zc_extrema_interp_enable" value="$(arg zc_extrema_interp_enable)" />
+    <param name="zc_smooth_max_support_frac" value="$(arg zc_smooth_max_support_frac)" />
     <param name="tp_dual_enable" value="$(arg tp_dual_enable)" />
     <param name="tp_dual_min_period" value="$(arg tp_dual_min_period)" />
     <param name="tp_dual_max_period" value="$(arg tp_dual_max_period)" />
@@ -575,6 +996,18 @@
     <param name="zc_probe_min_points" value="$(arg zc_probe_min_points)" />
     <param name="zc_probe_radii" value="$(arg zc_probe_radii)" type="string" />
     <param name="zc_probe_grid_nx" value="$(arg zc_probe_grid_nx)" />
+    <param name="zc_box_grid_enable" value="$(arg zc_box_grid_enable)" />
+    <param name="zc_box_step_m" value="$(arg zc_box_step_m)" />
+    <param name="zc_box_origin_x" value="$(arg zc_box_origin_x)" />
+    <param name="zc_box_origin_y" value="$(arg zc_box_origin_y)" />
+    <param name="zc_box_x_min" value="$(arg zc_box_x_min)" />
+    <param name="zc_box_x_max" value="$(arg zc_box_x_max)" />
+    <param name="zc_box_y_min" value="$(arg zc_box_y_min)" />
+    <param name="zc_box_y_max" value="$(arg zc_box_y_max)" />
+    <param name="zc_box_decim_sec" value="$(arg zc_box_decim_sec)" />
+    <param name="zc_box_p_max" value="$(arg zc_box_p_max)" />
+    <param name="zc_box_max_probes" value="$(arg zc_box_max_probes)" />
+    <param name="zc_box_drop_after" value="$(arg zc_box_drop_after)" />
     <param name="zc_probe_grid_ny" value="$(arg zc_probe_grid_ny)" />
     <param name="zc_probe_partition" value="$(arg zc_probe_partition)" />
     <param name="zc_probe_adaptive_enable" value="$(arg zc_probe_adaptive_enable)" />
@@ -596,6 +1029,7 @@
     <param name="stage_b_demean_enable" value="$(arg stage_b_demean_enable)" />
     <param name="stage_b_detrend_enable" value="$(arg stage_b_detrend_enable)" />
     <param name="publish_stage_b_input" value="$(arg publish_stage_b_input)" />
+    <param name="publish_xfiltered" value="$(arg publish_xfiltered)" />
     <param name="stage_b_input_topic" value="$(arg stage_b_input_topic)" />
     <param name="publish_stage_b_sigzc" value="$(arg publish_stage_b_sigzc)" />
     <param name="ror_enable" value="$(arg ror_enable)" />
@@ -622,6 +1056,50 @@
     <param name="csv_batch_flush_sec" value="$(arg csv_batch_flush_sec)" />
     <param name="csv_batch_size" value="$(arg csv_batch_size)" />
   </node>
+
+  <!-- 十口径滚动 CSV 记录器：
+    5 个波高口径（4σ / SIG / 上跨零点 / 集合谱 Hm0 / LSE Hm0）
+    2 个周期口径（集合谱双峰 Tp / LSE 双峰 Tp）
+    3 个浪向口径（LSE / 探针阵列 / 梯度）
+    与主节点解耦，独立订阅话题落盘，主节点卡顿不影响记录。 -->
+  <node if="$(arg estimators_csv_enable)" pkg="chapter10_tutorials"
+        type="wave_estimators_csv.py" name="wave_estimators_csv" output="screen">
+    <param name="rate_hz" value="$(arg estimators_csv_rate_hz)" />
+    <param name="output_dir" value="$(arg estimators_csv_output_dir)" />
+    <param name="max_rows_per_file" value="$(arg estimators_csv_max_rows_per_file)" />
+    <param name="max_file_mb" value="$(arg estimators_csv_max_file_mb)" />
+    <param name="fresh_timeout_sec" value="$(arg estimators_csv_fresh_timeout_sec)" />
+    <param name="session_subdir_enable" value="true" />
+    <param name="session_keep_count" value="$(arg estimators_csv_session_keep_count)" />
+    <param name="session_keep_days" value="$(arg estimators_csv_session_keep_days)" />
+    <param name="prefix" value="wave_estimators" />
+    <param name="session_tag" value="$(arg session_tag)" />
+    <!-- R6.32：UDP 实际发送的 3 个数（Tp/Hs/dir）**单独**滚动落盘。同一
+         session 目录、同一 part 编号规则、同一行数/体积阈值，但不混进主宽表：
+         主表是 1 Hz 全口径快照，UDP 表是「真正发出去的帧」，语义不同。
+         事件驱动写入（每次 /wave/params_udp 一帧一行），send_ok 列区分
+         发送成功/失败重试。 -->
+    <param name="udp_csv_enable" value="$(arg estimators_csv_udp_enable)" />
+    <param name="udp_prefix" value="wave_udp" />
+    <param name="udp_topic" value="/wave/params_udp" />
+    <param name="udp_max_rows_per_file" value="$(arg estimators_csv_max_rows_per_file)" />
+    <param name="udp_max_file_mb" value="$(arg estimators_csv_max_file_mb)" />
+    <param name="udp_min_interval_sec" value="$(arg estimators_csv_udp_min_interval_sec)" />
+    <!-- R6.35：方向与 metrics 一致——按天建目录、每 60 min 换文件 -->
+    <param name="segment_sec" value="$(arg record_segment_sec)" />
+          <!-- R6.36：AIS fix freshness；过期保留最后值但 ais_valid=0。 -->
+          <param name="ais_topic" value="$(arg aisstream_output_topic)" />
+          <param name="ais_target_mmsi" value="$(arg aisstream_target_mmsi)" />
+          <param name="ais_fresh_timeout_sec" value="$(arg ais_fresh_timeout_sec)" />
+  </node>
+
+     <!-- R6.36：只接收一个 MMSI 的 AIS PositionReport；API key 由本机文件读取。 -->
+     <node if="$(arg aisstream_enable)" pkg="chapter10_tutorials"
+                    type="wave_aisstream_bridge.py" name="wave_aisstream_bridge" output="screen">
+          <param name="target_mmsi" value="$(arg aisstream_target_mmsi)" />
+          <param name="api_key_file" value="$(arg aisstream_api_key_file)" />
+          <param name="output_topic" value="$(arg aisstream_output_topic)" />
+     </node>
 
   <!-- 可选 Foxglove Bridge：供 Foxglove Studio 远程连接，连接方式选 Foxglove WebSocket。 -->
   <group if="$(arg foxglove_enable)">

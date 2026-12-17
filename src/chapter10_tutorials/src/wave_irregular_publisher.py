@@ -500,19 +500,38 @@ def main() -> None:
     # 空间范围与采样方式（规则网格或随机均匀采样）
     length_x = _param_float("~length_x", 80.0)
     width_y = _param_float("~width_y", 30.0)
+    # x 起点偏移：采样域为 [x_offset, x_offset+length_x]。
+    # 历史实现把 x 固定在 [0, length_x]，而 R5.9 生成端与 portable 版都用
+    # x_offset=-S/2 使小域居中于原点。若此处仍从 0 开始，6×6 m 域的 bbox 中心
+    # 会落在 (3,0)，重建端自动 3×3 探针网格随之偏心 ⇒ ZC H1/3 与 probe 测向
+    # 同时跑偏，而 4σ/集合谱/LSE（不依赖探针几何）仍然正常。
+    x_offset = _param_float("~x_offset", 0.0)
     dx = _param_float("~dx", 0.25)
     dy = _param_float("~dy", 0.25)
     random_sampling = _param_bool("~random_sampling", False)
     n_points = _param_int("~n_points", 20000)
     sample_seed = _param_int("~sample_seed", 42)
     sampling_mode = _param_str("~sampling_mode", "gaussian")
-    gaussian_center = _param_pair_float("~gaussian_center", (length_x * 0.6, 0.0))
+    # 高斯中心必须相对域起点定义：若固定写 length_x*0.6，把域平移到 [-3,3] 后
+    # 中心仍落在 3.6（域外），截断会把点全部挤到右边界。
+    gaussian_center = _param_pair_float(
+        "~gaussian_center", (x_offset + length_x * 0.6, 0.0)
+    )
     gaussian_std = _param_pair_float("~gaussian_std", (length_x * 0.15, width_y * 0.2))
     mixture_ratio = _param_float("~mixture_ratio", 0.7)
     gaussian_truncate = _param_bool("~gaussian_truncate", True)
     resample_each_frame = _param_bool("~resample_each_frame", False)
     rot_enable = _param_bool("~rot_enable", True)
     rot_topic = _param_str("~rot_topic", "/wave/rot_angles")
+    # 姿态施加方向约定（决定 rot_enable 如何在点云上生效）：
+    #   sensor：物理正确 —— 船体姿态 R_w 时，水平海面在传感器系里看见的是 R_wᵀ，
+    #           故点云按 ``pts @ R_w`` 旋转；与同时发布的 IMU.orientation 自洽。
+    #   legacy：历史行为 —— ``pts @ R_w.T``，方向与发布的姿态相反，
+    #           与重建端的动态补偿模型不兼容（补偿会叠加两次）。
+    rot_apply_sense = _param_str("~rot_apply_sense", "sensor").strip().lower()
+    if rot_apply_sense not in ("sensor", "legacy"):
+        print("[warn] rot_apply_sense=%s 非法，回退为 sensor" % rot_apply_sense)
+        rot_apply_sense = "sensor"
     rot_max_deg = _param_triple_float("~rot_max_deg", (5.0, 5.0, 0.0))
     rot_seed = _param_int("~rot_seed", 7)
     rot_each_frame = _param_bool("~rot_each_frame", True)
@@ -631,7 +650,7 @@ def main() -> None:
         dir_mean_gen = 0.0
 
     def _sample_uniform(rng: np.random.Generator, n: int) -> Tuple[np.ndarray, np.ndarray]:
-        xs = rng.uniform(0.0, length_x, n).astype(np.float32)
+        xs = rng.uniform(x_offset, x_offset + length_x, n).astype(np.float32)
         ys = rng.uniform(-width_y / 2.0, width_y / 2.0, n).astype(np.float32)
         return xs, ys
 
@@ -645,7 +664,7 @@ def main() -> None:
         if not gaussian_truncate:
             xs = rng.normal(cx, sx, n).astype(np.float32)
             ys = rng.normal(cy, sy, n).astype(np.float32)
-            xs = np.clip(xs, 0.0, length_x)
+            xs = np.clip(xs, x_offset, x_offset + length_x)
             ys = np.clip(ys, -width_y / 2.0, width_y / 2.0)
             return xs, ys
         xs_list: List[np.ndarray] = []
@@ -656,8 +675,8 @@ def main() -> None:
             xs = rng.normal(cx, sx, m).astype(np.float32)
             ys = rng.normal(cy, sy, m).astype(np.float32)
             mask = (
-                (xs >= 0.0)
-                & (xs <= length_x)
+                (xs >= x_offset)
+                & (xs <= x_offset + length_x)
                 & (ys >= -width_y / 2.0)
                 & (ys <= width_y / 2.0)
             )
@@ -693,7 +712,7 @@ def main() -> None:
         # 随机采样点：支持均匀/高斯/混合密度
         xs_flat, ys_flat = _sample_points(rng_sample, n_points)
     else:
-        x_vals = np.arange(0.0, length_x + 1e-6, dx, dtype=np.float32)
+        x_vals = np.arange(x_offset, x_offset + length_x + 1e-6, dx, dtype=np.float32)
         y_vals = np.arange(-width_y / 2.0, width_y / 2.0 + 1e-6, dy, dtype=np.float32)
         X, Y = np.meshgrid(x_vals, y_vals, indexing="ij")
     fields = make_fields()
@@ -763,7 +782,7 @@ def main() -> None:
         cx, sx = np.cos(rx), np.sin(rx)
         cy, sy = np.cos(ry), np.sin(ry)
         cz, sz = np.cos(rz), np.sin(rz)
-        # Rz * Ry * Rx
+        # Rz * Ry * Rx —— 这是"船体/传感器相对世界"的姿态矩阵 R_w
         R = np.array(
             [
                 [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
@@ -772,7 +791,12 @@ def main() -> None:
             ],
             dtype=np.float32,
         )
-        return (pts @ R.T).astype(np.float32)
+        if rot_apply_sense == "legacy":
+            # 历史行为：pts @ R_wᵀ，与下面发布的 IMU 姿态方向相反
+            return (pts @ R.T).astype(np.float32)
+        # sensor：船体姿态 R_w 时传感器的观测为 p_lidar = R_wᵀ·p_level，
+        # 行向量形式即 p_lidar_row = p_level_row @ R_w，与 IMU 发布自洽。
+        return (pts @ R).astype(np.float32)
 
     def _apply_fixed_transform(pts: np.ndarray) -> np.ndarray:
         if pts.size == 0:

@@ -178,5 +178,110 @@ class HeaveLeverArmTests(unittest.TestCase):
         self.assertNotAlmostEqual(heave_analytic, heave_from_tf, places=3)
 
 
+class ImuAttitudeEstimatorTests(unittest.TestCase):
+    """无 orientation 字段的 IMU（Livox /livox/imu）姿态估计与补偿矩阵。"""
+
+    G = 9.80665
+
+    @staticmethod
+    def _sensor_to_level(roll_deg: float, pitch_deg: float, yaw_deg: float = 0.0) -> np.ndarray:
+        return np.array(
+            pose_tf._tft.euler_matrix(
+                math.radians(roll_deg), math.radians(pitch_deg), math.radians(yaw_deg)
+            )[:3, :3],
+            dtype=float,
+        )
+
+    def _accel_sensor(self, roll_deg: float, pitch_deg: float) -> np.ndarray:
+        rot = self._sensor_to_level(roll_deg, pitch_deg)
+        return rot.T @ np.array([0.0, 0.0, self.G])
+
+    def test_static_tilt_converges_to_truth(self):
+        for roll_deg, pitch_deg in ((0.0, 0.0), (0.0, 60.0), (5.0, 60.0), (-7.0, 58.0)):
+            acc = self._accel_sensor(roll_deg, pitch_deg)
+            est = pose_tf.ImuAttitudeEstimator(kp=2.0)
+            t = 0.0
+            for _ in range(1500):
+                t += 0.005
+                q = est.update(t, 0.0, 0.0, 0.0, acc[0], acc[1], acc[2])
+            rot = pose_tf.quaternion_to_matrix3(q).astype(float)
+            roll = math.degrees(math.atan2(rot[2, 1], rot[2, 2]))
+            pitch = math.degrees(math.atan2(-rot[2, 0], math.hypot(rot[2, 1], rot[2, 2])))
+            self.assertAlmostEqual(roll, roll_deg, delta=0.05)
+            self.assertAlmostEqual(pitch, pitch_deg, delta=0.05)
+
+    def test_g_unit_accel_converges_from_attitude_error(self):
+        """Livox 加速度以 g 为单位时，重力校正仍能收敛姿态误差。"""
+        roll_deg, pitch_deg = 1.93, 55.05
+        accel_si = self._accel_sensor(roll_deg, pitch_deg)
+        accel_g = accel_si / self.G
+        truth = self._sensor_to_level(roll_deg, pitch_deg)
+        truth_up_sensor = truth.T @ np.array([0.0, 0.0, 1.0])
+        est = pose_tf.ImuAttitudeEstimator(kp=2.0)
+        est.init_from_accel(0.0, 0.0, 1.0)
+        t = 0.0
+        for _ in range(2000):
+            t += 0.005
+            q = est.update(t, 0.0, 0.0, 0.0, *accel_g)
+        rot = pose_tf.quaternion_to_matrix3(q).astype(float)
+        gravity_error_deg = math.degrees(math.acos(np.clip(
+            rot[2, :] @ truth_up_sensor, -1.0, 1.0
+        )))
+        self.assertLess(gravity_error_deg, 0.2)
+
+    def test_dynamic_roll_tracked_with_gyro(self):
+        static = self._sensor_to_level(0.0, 60.0)
+        est = pose_tf.ImuAttitudeEstimator(kp=0.2)
+        est.init_from_accel(*self._accel_sensor(0.0, 60.0))
+        dt = 0.005
+        amp, period = 6.0, 6.0
+        w = 2.0 * math.pi / period
+        worst = 0.0
+        for i in range(1, 2400):
+            t = i * dt
+            phi = amp * math.sin(w * t)
+            phi_dot = math.radians(amp * w * math.cos(w * t))
+            # 物理合成：R_sensor = R_body · R_static（船体横摇叠加在安装倾角上）
+            truth = self._sensor_to_level(phi, 0.0) @ static
+            acc = truth.T @ np.array([0.0, 0.0, self.G])
+            # 传感器系角速度：ω_s = R_sensor^T · ω_level
+            omega = truth.T @ np.array([phi_dot, 0.0, 0.0])
+            q = est.update(t, omega[0], omega[1], omega[2], acc[0], acc[1], acc[2])
+            if t > 2.0:
+                rot = pose_tf.quaternion_to_matrix3(q).astype(float)
+                err = math.degrees(
+                    math.acos(max(-1.0, min(1.0, float(np.clip(rot[2, :] @ truth[2, :], -1, 1)))))
+                )
+                worst = max(worst, err)
+        self.assertLess(worst, 0.5, f"动态姿态跟踪误差过大: {worst:.3f} deg")
+
+    def test_sensor_frame_matrix_levels_cloud_exactly(self):
+        rng = np.random.default_rng(7)
+        points = rng.normal(size=(8, 3)) * 40.0
+        rot_static = pose_tf.fixed_tilt_matrix(60.0).astype(float)
+        for roll_deg, pitch_deg in ((0.0, 0.0), (5.0, 0.0), (-4.0, 3.0), (10.0, -6.0)):
+            rot_sensor = self._sensor_to_level(roll_deg, pitch_deg) @ rot_static
+            comp = rot_static @ rot_sensor  # 代码里 rot_comp_matrix 的取值
+            leveled = (comp.T @ (rot_static @ points.T)).T
+            truth = (rot_sensor.T @ points.T).T
+            self.assertLess(float(np.abs(leveled - truth).max()), 1e-3)
+
+    def test_legacy_tilt_matrix_is_not_exact_for_large_tilt(self):
+        """反例：旧口径（仅 roll/pitch，忽略 yaw）在 60° 安装下会有明显残差。"""
+        rot_static = pose_tf.fixed_tilt_matrix(60.0).astype(float)
+        rot_sensor = self._sensor_to_level(6.0, 0.0) @ rot_static
+        legacy = prep.build_rotation_compensation_matrix(
+            np.array(pose_tf.quaternion_to_rpy_deg(
+                *pose_tf._tft.quaternion_from_matrix(
+                    np.vstack([np.hstack([rot_sensor, np.zeros((3, 1))]), [0, 0, 0, 1]])
+                )
+            )).astype(np.float32)
+        )
+        points = np.array([[50.0, 0.0, 0.0], [100.0, 0.0, 0.0]], dtype=float)
+        leveled = (legacy.T @ (rot_static @ points.T)).T
+        truth = (rot_sensor.T @ points.T).T
+        self.assertGreater(float(np.abs(leveled - truth).max()), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

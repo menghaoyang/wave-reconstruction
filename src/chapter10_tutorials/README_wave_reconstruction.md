@@ -43,8 +43,8 @@
 ### 一、必调参数（现场首先修改，快速适配环境）
 
 #### 点云与旋转
-- `~rotation_deg` (float, 默认 15.0): 绕 Y 轴顺时针旋转角度。根据 Livox 安装姿态调整。该固定倾角由 ROS `tf2_ros.StaticTransformBroadcaster` 发布为静态变换 `livox_tilted -> livox_frame`，旋转矩阵由 `tf.transformations.rotation_matrix` 生成。
-- `~x_min`/`~x_max` (float, 默认 10.0/200.0): 原始点云 x 方向距离窗口，先过滤再做固定旋转，避开栏杆(近端)和稀疏区(远端)。
+- `~rotation_deg` (float, 默认 60.0): 静态安装纵倾角（绕 Y 轴）。现场 Livox 安装纵倾 60°；动态纵摇/横摇由 IMU（`~rot_topic`，默认 `/livox/imu`）实时补偿。该固定倾角由 ROS `tf2_ros.StaticTransformBroadcaster` 发布为静态变换 `livox_tilted -> livox_frame`，旋转矩阵由 `tf.transformations.rotation_matrix` 生成。
+- `~x_min`/`~x_max` (float, 默认 -inf/+inf = **不裁剪**): 原始点云 x 方向距离窗口，先过滤再做固定旋转。默认不裁剪即全视场；需要避开栏杆(近端)或稀疏区(远端)时再显式给出，如 `x_min:=2.0 x_max:=100.0`。
 - `~reconstruction_method` (str, 默认 `fft`): 重构算法选择，可选 `fft`/`grid`/`mls`/`spec_ls`/`poisson`/`neural`。
 - `~fft_filter` (str, 默认 `gaussian`): FFT 频域滤波类型，`ideal`（理想截止）或 `gaussian`（高斯渐变）。
 - `~fit_only_mode` (bool, 默认 False): 仅执行拟合路径，跳过 SIG/ZC 估计及完整波参发布。
@@ -107,7 +107,10 @@
 - `~rot_compensate_enable` (bool, 默认 True): 启用转角反补偿。
 - `~rot_sync_enable` (bool, 默认 True): 启用点云与转角时间同步（message_filters）。
 - `~rot_sync_slop` (float, 默认 0.08): 点云-转角时间容差(秒)。
-- `~rot_topic` (默认 `/wit/imu`): 转角输入话题；补偿仅使用 roll/pitch，yaw 只记录不参与反补偿。
+- `~rot_topic` (默认 `/livox/imu`): 转角输入话题。默认口径（`rot_compensate_frame=sensor`）使用完整姿态，不再丢弃 yaw。
+- `~rot_compensate_frame` (str, 默认 `sensor`): 补偿矩阵口径。`sensor` = M = R_static · R_IMU，对任意安装倾角精确摆平（IMU 与雷达同体时必须用）；`tilt` = 历史口径，仅用 roll/pitch 欧拉角，要求 IMU 近似水平安装。
+- `~imu_attitude_source` (str, 默认 `auto`): 姿态来源。`auto` 有四元数就用、否则用 `gyro + accel` 互补滤波；Livox 驱动 `/livox/imu` 不带 orientation（恒为全零），会自动走滤波。
+- `~imu_attitude_kp` / `~imu_attitude_ki` (默认 0.2 / 0.0): 互补滤波重力校正增益；kp 越小重力越“慢”，波浪频段越由陀螺主导。
 - `~rot_msg_type` (str, 默认 `auto`): 转角消息类型，`auto`（按话题名推断）/`imu`（sensor_msgs/Imu）/`float32multiarray`。话题为 `/wit/imu` 时自动识别为 Imu。
 - `~rot_sync_allow_headerless` (bool, 默认 True): 允许无 Header 的转角消息参与同步。
 - `~imu_zero_enable` (bool, 代码默认 True，launch 默认 **True**): 启用 IMU 启动零位标定。启动后先采样若干帧作为参考姿态，再使用相对角度补偿。

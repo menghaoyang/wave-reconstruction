@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Wave Measurement Stack
+Name[zh_CN]=测波系统（雷达 + IMU + 重建 + RViz）
+Comment=Start Livox driver + WIT IMU + wave reconstruction + RViz after desktop login
+Comment[zh_CN]=登录桌面后自动启动雷达、IMU、测波端与 RViz
+Exec=bash -lc "exec /home/ouc/catkin_ws/start_wave_livox.sh >> /tmp/wave_autostart.log 2>&1"
+Path=/home/ouc/catkin_ws
+Icon=utilities-system-monitor
+Terminal=false
+Hidden=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10

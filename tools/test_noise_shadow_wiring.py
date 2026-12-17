@@ -58,7 +58,8 @@ class ReconstructionShadowWiringTests(unittest.TestCase):
 
     def test_shadow_is_opt_in_and_does_not_replace_raw_lse_input(self):
         self.assertIn('~noise_shadow_enable", False', self.source)
-        self.assertIn("self._lse_buf.append(_t_lse_spec, points)", self.source)
+        # 原始 LSE 输入必须仍用摆平后的点云整帧写入（阴影路径不得替换它）
+        self.assertIn("self._lse_buf.append(_t_lse, _lse_pts)", self.source)
         self.assertIn("self._score_noise_shadow_frame", self.source)
         self.assertIn("self._noise_shadow_buf.append(float(stamp_sec), shadow_points)", self.source)
 

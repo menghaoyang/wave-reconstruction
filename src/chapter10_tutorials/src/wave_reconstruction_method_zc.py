@@ -23,26 +23,109 @@ except Exception:  # pragma: no cover
     BoxSeriesStore = None
 
 
-def resolve_grid_probe_sets(store, legacy_centers=None):
+def _as_tz_pair(item):
+        """把单个探针序列统一成 (t_arr, z_arr)；无法解析返回 None。
+
+        支持两种输入：
+          ① 元素为 (t, z) 元组的序列（历史格式，内部转换）；
+          ② (t_arr, z_arr) 两个 ndarray 的元组（调用方已预转换，直接复用）。
+        R6.14：同一批探针数据在一轮里只转换一次，供多个口径共用。
+        """
+        if item is None:
+                return None
+        if (isinstance(item, tuple) and len(item) == 2
+                        and isinstance(item[0], np.ndarray)
+                        and isinstance(item[1], np.ndarray)):
+                return item[0], item[1]
+        try:
+                return (np.array([p[0] for p in item], dtype=float),
+                                np.array([p[1] for p in item], dtype=float))
+        except (TypeError, IndexError, ValueError):
+                return None
+
+
+def resolve_grid_probe_sets(store, legacy_centers=None, max_boxes=0,
+                            frozen_keys=None):
     """R5.11: 从固定栅格仓库解析本帧参与融合的探针集合。
 
-    返回值与旧路径同形: ``(centers (n,2), probe_series [list[tuple]], degraded)``。
+    返回 ``(centers (n,2), probe_series [list[tuple]], degraded, keys)``。
+    盒心由栅格几何决定、与当前帧点云无关，所以 ``centers`` 不会随帧漂移——
+    这是“探针中心固定在网格中心”的落地实现。
+
+    ``frozen_keys``：首次解析后固化的盒键列表。给定后不再按空帧率重新排序选盒，
+    保证逐探针时间序列跨帧连续；否则每帧都可能换一批盒，历史序列被丢弃。
     ``legacy_centers`` 仅为兼容调用方签名而保留；store 存在时由栅格接管。
     """
-    keys, degraded = store.fusion_set()
+    keys, degraded = store.fusion_set(max_boxes=int(max_boxes or 0),
+                                      frozen_keys=frozen_keys)
     centers = store.centers(keys)
     series = [store.series(k) for k in keys]
-    return centers, series, degraded
+    return centers, series, degraded, keys
 
 
-def _resolve_smooth_window(sample_dt: float, sample_window: int, width_sec: float) -> int:
-	"""Resolve an odd sample count from a fixed physical support width."""
-	if not np.isfinite(sample_dt) or sample_dt <= 0.0 or width_sec <= 0.0:
+def _quick_mean_period(t_arr, z_arr) -> float:
+	"""粗估零上跨平均周期（秒），仅用于平滑窗守卫，故不做过零滤波。
+
+	R6.13：``_resolve_smooth_window`` 需要先知道主周期才能判断中值窗是否会削峰。
+	这里用**未滤波**序列直接做一次零上跨；带噪时结果偏小（多计伪跨），
+	但守卫只关心数量级（是否超出 T/10），偏保守正是我们要的方向。
+	"""
+	try:
+		z = np.asarray(z_arr, dtype=float)
+		t = np.asarray(t_arr, dtype=float)
+	except (TypeError, ValueError):
+		return 0.0
+	if z.size < 8 or t.size != z.size:
+		return 0.0
+	z = z - float(np.mean(z))
+	dt_all = np.diff(t)
+	up = (z[:-1] < 0.0) & (z[1:] >= 0.0) & (dt_all > 0.0)
+	idx = np.flatnonzero(up)
+	if idx.size < 3:
+		return 0.0
+	z_up = z[idx]
+	z_next = z[idx + 1]
+	alpha = (-z_up) / (z_next - z_up + 1e-12)
+	cross = t[idx] + alpha * dt_all[idx]
+	span = float(cross[-1] - cross[0])
+	n_period = float(cross.size - 1)
+	if n_period <= 0.0 or span <= 0.0:
+		return 0.0
+	period = span / n_period
+	return period if np.isfinite(period) and period > 0.0 else 0.0
+
+
+def _resolve_smooth_window(sample_dt: float, sample_window: int, width_sec: float,
+						   period_sec: float = 0.0,
+						   max_support_frac: float = 0.0) -> int:
+	"""Resolve an odd sample count from a fixed physical support width.
+
+	R6.13 新增周期守卫（默认关闭，需显式给 ``max_support_frac`` > 0）：
+	滑动中值对正弦的削峰衰减约为 ``cos(pi * (win-1) * dt / T)``，其中
+	``(win-1)*dt`` 是窗口的**全支撑宽度**（3 点窗 = 2*dt）。当采样过粗时
+	该衰减会变成系统性低估：实测 h05L(Δt=0.706 s, Tp=8.03 s) 用 3 点中值
+	让 ZC H1/3 低估 26%（复现脚本 tools/diag_zc_real_spectrum.py）。
+
+	``max_support_frac`` 给出容忍度：要求 ``(win-1)*dt / T <= max_support_frac``，
+	超出则把窗口逐 2 收缩（3→1→0），收缩到 1 即等同关闭中值。
+	取 0.10 对应削峰抑制 ≤ 5%（cos(pi*0.10)=0.951）。
+	``max_support_frac`` <= 0 或 ``period_sec`` 无效时保持旧行为。
+	"""
+	if not np.isfinite(sample_dt) or sample_dt <= 0.0:
 		return max(0, int(sample_window))
-	window = max(1, int(round(float(width_sec) / float(sample_dt))) + 1)
+	if width_sec > 0.0:
+		window = max(1, int(round(float(width_sec) / float(sample_dt))) + 1)
+	else:
+		# 未给物理支撑宽度 ⇒ 沿用样本数配置（宽度为 0 不代表跳过守卫）
+		window = max(1, int(sample_window))
 	if window % 2 == 0:
 		window += 1
-	return window
+	if (max_support_frac > 0.0 and np.isfinite(period_sec)
+			and period_sec > 0.0 and window >= 3):
+		max_support = float(max_support_frac) * float(period_sec)
+		while window >= 3 and (window - 1) * float(sample_dt) > max_support:
+			window -= 2
+	return max(0, window)
 
 
 def _interpolate_local_extreme(times, values, index: int, mode: str):
@@ -65,6 +148,55 @@ def _interpolate_local_extreme(times, values, index: int, mode: str):
 		return float(times[index]), float(values[index])
 	value = float(a) * vertex * vertex + float(b) * vertex + float(c)
 	return float(times[index]) + vertex, value
+
+
+def _refine_extremum_values(times, values, index_arr, mode: str) -> np.ndarray:
+	"""向量化三点抛物线极值修正（与 ``_interpolate_local_extreme`` 等价）。
+
+	三点唯一确定一条抛物线，故闭式顶点解与逐点 ``np.polyfit`` 结果相同；
+	但把“每探针每帧 ~80 个波”的 Python 循环降到一次数组运算。
+	这是 PARABOLA 能够作为生产默认的前提（旧实现 9 探针 × 每帧 >700 次 polyfit，
+	是 r612 基线 58%~74% 丢帧的主要 CPU 来源之一）。
+	"""
+	values = np.asarray(values, dtype=float)
+	t = np.asarray(times, dtype=float)
+	out = values[np.asarray(index_arr, dtype=int)].astype(float)
+	idx = np.asarray(index_arr, dtype=int)
+	ok = (idx > 0) & (idx < values.size - 1)
+	if not np.any(ok):
+		return out
+	pos = np.flatnonzero(ok)
+	i = idx[ok]
+	y0, y1, y2 = values[i - 1], values[i], values[i + 1]
+	d1 = t[i] - t[i - 1]
+	d2 = t[i + 1] - t[i]
+	good = np.isfinite(y0) & np.isfinite(y1) & np.isfinite(y2) & (d1 > 0.0) & (d2 > 0.0)
+	if not np.any(good):
+		return out
+	y0, y1, y2 = y0[good], y1[good], y2[good]
+	d1, d2 = d1[good], d2[good]
+	with np.errstate(divide="ignore", invalid="ignore"):
+		a = ((y2 - y1) / d2 + (y0 - y1) / d1) / (d1 + d2)
+		b = (y2 - y1) / d2 - a * d2
+		sign_ok = (a < 0.0) if mode == "max" else (a > 0.0)
+		vertex = -b / (2.0 * a)
+		value = y1 - b * b / (4.0 * a)
+	usable = sign_ok & np.isfinite(value) & (vertex >= -d1) & (vertex <= d2)
+	if np.any(usable):
+		out[pos[good][usable]] = value[usable]
+	return out
+
+
+def _first_index_per_group(mask, groups):
+	"""每组（连续同值 groups）中第一个 True 的位置；向量化避免逐段 argmax。"""
+	cand = np.flatnonzero(mask)
+	if cand.size == 0:
+		return cand
+	gid = groups[cand]
+	first = np.empty(gid.size, dtype=bool)
+	first[0] = True
+	first[1:] = gid[1:] != gid[:-1]
+	return cand[first]
 
 
 def _spectral_peak_candidates(
@@ -437,6 +569,110 @@ def _spectral_hm0(
 	return float(4.0 * np.sqrt(m0))
 
 
+def _spectral_hm0_and_period(
+	t_arr: np.ndarray,
+	z_arr: np.ndarray,
+	min_period: float,
+	max_period: float,
+):
+	"""一次 rfft 同时给出 Hm0 与谱峰周期 Tp。
+
+	R6.14 合并：`_spectral_hm0` 与 `_spectral_peak_period` 原先各自做一遍
+	“均匀重采样 → 去均值 → Hann 加窗 → rfft”，前处理与频谱完全相同，
+	属于同序列双 FFT（开启 `zc_probe_spec_enable` 时每探针浪费一倍）。
+	这里只算一次，PSD 归一后同时用于 m0 积分与谱峰搜索（峰值位置不受单调
+	归一化影响）。语义与原两个函数一致：谱峰取不到时返回 None，m0 在频带为
+	空时退回全正频带。
+
+	返回 (hm0, tp) 或 None。
+	"""
+	if t_arr is None or z_arr is None:
+		return None
+	if t_arr.size < 8 or z_arr.size < 8:
+		return None
+	dt = np.diff(t_arr)
+	dt = dt[np.isfinite(dt) & (dt > 0.0)]
+	if dt.size == 0:
+		return None
+	dt_med = float(np.median(dt))
+	if not np.isfinite(dt_med) or dt_med <= 0.0:
+		return None
+
+	t0 = float(t_arr[0])
+	t1 = float(t_arr[-1])
+	span = t1 - t0
+	if not np.isfinite(span) or span <= dt_med * 4.0:
+		return None
+
+	n_uniform = int(np.floor(span / dt_med)) + 1
+	n_uniform = max(n_uniform, 8)
+	max_uniform = 20000
+	if n_uniform > max_uniform:
+		n_uniform = max_uniform
+		dt_med = span / float(max_uniform - 1)
+	if dt_med <= 0.0:
+		return None
+
+	t_uniform = t0 + np.arange(n_uniform, dtype=float) * dt_med
+	z_uniform = np.interp(t_uniform, t_arr, z_arr)
+	z_uniform = z_uniform - float(np.mean(z_uniform))
+	if not np.isfinite(z_uniform).any():
+		return None
+	if float(np.std(z_uniform)) <= 1e-12:
+		return None
+
+	if n_uniform >= 4:
+		window = np.hanning(n_uniform)
+	else:
+		window = np.ones(n_uniform, dtype=float)
+	win_energy = float(np.sum(window * window))
+	if win_energy <= 1e-12:
+		return None
+
+	fs = 1.0 / dt_med
+	spec = np.fft.rfft(z_uniform * window)
+	freqs = np.fft.rfftfreq(n_uniform, d=dt_med)
+	if freqs.size < 2:
+		return None
+	psd = (np.abs(spec) ** 2) / (fs * win_energy)
+	if n_uniform % 2 == 0:
+		if psd.size > 2:
+			psd[1:-1] *= 2.0
+	else:
+		if psd.size > 1:
+			psd[1:] *= 2.0
+
+	min_p = max(1e-6, float(min_period))
+	max_p = max(min_p + 1e-6, float(max_period))
+	f_low = 1.0 / max_p
+	f_high = 1.0 / min_p
+	band = (freqs > 0.0) & (freqs >= f_low) & (freqs <= f_high)
+
+	# ---- 谱峰周期 ----
+	tp = None
+	if np.any(band):
+		p = np.full_like(psd, -np.inf, dtype=float)
+		p[band] = psd[band]
+		idx = int(np.argmax(p))
+		if np.isfinite(p[idx]) and p[idx] > 0.0 and freqs[idx] > 0.0:
+			tp = float(1.0 / freqs[idx])
+
+	# ---- m0 → Hm0（频带为空时退回全正频带，与原 _spectral_hm0 一致）----
+	band_m0 = band if np.any(band) else (freqs > 0.0)
+	if not np.any(band_m0):
+		return None
+	f_band = freqs[band_m0]
+	psd_band = psd[band_m0]
+	if f_band.size >= 2:
+		m0 = float(np.trapz(psd_band, f_band))
+	else:
+		df = float(freqs[1] - freqs[0]) if freqs.size >= 2 else 0.0
+		m0 = float(psd_band[0] * max(0.0, df))
+	if (not np.isfinite(m0)) or m0 <= 0.0:
+		return None
+	return float(4.0 * np.sqrt(m0)), tp
+
+
 def _fuse_values(
 	values: Sequence[float],
 	mode: str,
@@ -738,6 +974,7 @@ def _compute_probe_metrics(
 	compute_spectrum: bool = True,
 	zc_smooth_window_sec: float = 0.0,
 	zc_extrema_interp_enable: bool = False,
+	zc_smooth_max_support_frac: float = 0.0,
 ) -> Optional[Tuple[float, float, float, int, float, float]]:
 	"""从单个探针时间序列计算 (H1/3, Tp_zc, Hm0_spec, n_waves, Tp_spec, Tm)。
 
@@ -745,6 +982,10 @@ def _compute_probe_metrics(
 	Tm 为零上跨平均周期（有效波周期的均值，不带系数）。
 	compute_spectrum=False 时跳过本探针的两次 FFT（Hm0_spec/Tp_spec 返回 NaN），
 	由调用方改用集合谱提供 Hm0/Tp（A 链瘦身，省 144 次 FFT）。
+
+	``zc_smooth_max_support_frac`` > 0 时启用 R6.13 周期守卫：先用**未滤波**
+	序列粗估零上跨周期，若中值窗全支撑 ``(win-1)*dt`` 超过 ``frac*T`` 则收缩
+	窗口（可为 0 = 关闭）。用于消除粗采样下的系统性削峰低估。
 	"""
 	if t_arr is None or z_arr is None:
 		return None
@@ -756,7 +997,12 @@ def _compute_probe_metrics(
 		return None
 
 	sample_dt = float(np.median(np.diff(t_arr))) if t_arr.size > 1 else 0.0
-	win = _resolve_smooth_window(sample_dt, zc_smooth_window, zc_smooth_window_sec)
+	period_guard = 0.0
+	if zc_smooth_max_support_frac > 0.0:
+		period_guard = _quick_mean_period(t_arr, z_work)
+	win = _resolve_smooth_window(sample_dt, zc_smooth_window, zc_smooth_window_sec,
+								 period_sec=period_guard,
+								 max_support_frac=zc_smooth_max_support_frac)
 	if win >= 3:
 		if win % 2 == 0:
 			win += 1
@@ -771,9 +1017,15 @@ def _compute_probe_metrics(
 		return None
 	if float(np.std(z_d)) <= 1e-12:
 		return None
-	hm0_spec = _spectral_hm0(t_arr, z_d, zc_min_period, zc_max_period) if compute_spectrum else float("nan")
-	if compute_spectrum and hm0_spec is None:
-		return None
+	hm0_spec = float("nan")
+	_tp_spec_raw = None
+	if compute_spectrum:
+		# R6.14：Hm0 与谱峰周期由同一次 rfft 给出（原先各算一遍）
+		_res_spec = _spectral_hm0_and_period(
+			t_arr, z_d, zc_min_period, zc_max_period)
+		if _res_spec is None:
+			return None
+		hm0_spec, _tp_spec_raw = _res_spec
 
 	# 零上跨：向量化检测（负→非负且帧间隔为正），跨点时刻线性插值
 	dt_all = np.diff(t_arr)
@@ -790,21 +1042,31 @@ def _compute_probe_metrics(
 	# 单波波高：相邻跨点间段 [idx[m]+1, idx[m+1]] 的极差。
 	starts = idx[:-1] + 1
 	if zc_extrema_interp_enable:
-		heights = []
-		for i, start in enumerate(starts):
-			end = int(idx[i + 1])
-			segment = z_d[int(start):end + 1]
-			if segment.size <= 0:
-				heights.append(0.0)
-				continue
-			local_max = int(np.argmax(segment))
-			local_min = int(np.argmin(segment))
-			max_index = int(start) + local_max
-			min_index = int(start) + local_min
-			_, max_value = _interpolate_local_extreme(t_arr, z_d, max_index, "max")
-			_, min_value = _interpolate_local_extreme(t_arr, z_d, min_index, "min")
-			heights.append(float(max_value - min_value))
-		Hi_all = np.asarray(heights, dtype=float)
+		# 用三点抛物线修正段内峰/谷高度，抵消离散采样对极值的削峰。
+		# 全向量化：一次求段内极值位置 + 含闭式顶点的极值修正。
+		ends = idx[1:].copy()
+		_sentinel = int(idx[-1]) + 1
+		if _sentinel < z_d.size:
+			ends[-1] = _sentinel - 1
+		lengths = ends - starts + 1
+		keep = lengths > 0
+		if np.any(keep):
+			_st = starts[keep]
+			_en = ends[keep]
+			_lg = lengths[keep]
+			_shift = int(_st[0])
+			_off = _st - _shift
+			_vals = z_d[_shift:int(_en[-1]) + 1]
+			_groups = np.repeat(np.arange(_lg.size), _lg)
+			_gmax = np.maximum.reduceat(_vals, _off)
+			_gmin = np.minimum.reduceat(_vals, _off)
+			_pos_max = _first_index_per_group(_vals == np.repeat(_gmax, _lg), _groups) + _shift
+			_pos_min = _first_index_per_group(_vals == np.repeat(_gmin, _lg), _groups) + _shift
+			_peak = _refine_extremum_values(t_arr, z_d, _pos_max, "max")
+			_trough = _refine_extremum_values(t_arr, z_d, _pos_min, "min")
+			Hi_all = _peak - _trough
+		else:
+			Hi_all = np.zeros(0, dtype=float)
 	else:
 		_sentinel = int(idx[-1]) + 1
 		if _sentinel < z_d.size:
@@ -828,8 +1090,8 @@ def _compute_probe_metrics(
 	mean_T = float(np.mean(valid_T))
 	tp_coeff = max(0.1, float(zc_tp_mean_coeff))
 	Tp_zc = float(tp_coeff * mean_T)
-	Tp_spec = _spectral_peak_period(t_arr, z_d, zc_min_period, zc_max_period) if compute_spectrum else float("nan")
-	if compute_spectrum and (Tp_spec is None or (not np.isfinite(Tp_spec))):
+	Tp_spec = float(_tp_spec_raw) if _tp_spec_raw is not None else float("nan")
+	if compute_spectrum and not np.isfinite(Tp_spec):
 		Tp_spec = Tp_zc
 	n_waves = int(valid_T.size)
 	if not np.isfinite(Hs_h13) or not np.isfinite(Tp_zc):
@@ -848,23 +1110,53 @@ def _estimate_probe_array_direction(
 	max_lag_sec: float = 12.0,
 	band_lo: float = 0.6,
 	band_hi: float = 1.5,
+	speed_tol: float = 2.0,
+	diag: Optional[dict] = None,
 ):
 	"""十字探针阵正交基线 (C-E / C-N) 带通互相关时滞测向。
+
+	R6.33：新增**两条物理约束**（原先完全没有，导致低波高时方向随机）：
+	  ① 时滞搜索窗按 ``|τ| ≤ d·band_hi/cp_p`` 收窄（原先硬编码 ±12 s）；
+	  ② 求出 (τx,τy) 后必须满足 ``|u| = 1/c`` 落在带通对应的相速区间
+	     ``[band_lo, band_hi]/cp_p``（缩放 ``speed_tol`` 倍容差）。
+	     ``speed_tol`` 越大越宽松；1.0 表示严格按带通相速，2.0 允许 2 倍误差。
 
 	波面到达间距 d 的两探针时滞 τ = (d·û)/c_p，两条正交基线取比值后相速度消去：
 	θ = atan2(τ_y/Δy, τ_x/Δx)，时滞符号天然消解 180° 歧义。
 	带通 [band_lo, band_hi]·f_p 抑制多分量干扰并缓解相位卷绕；取符号相关峰
 	（非绝对值峰，避免半波长反相关伪峰）+ 抛物线亚样本细化。
 
+	``diag`` 非 None 时写入失败原因（reason/各中间量），供上层 loginfo 打点。
+
 	返回 (dir_deg, tau_x, tau_y, corr_x, corr_y, d_x, d_y) 或 None。
 	"""
+
+	def _fail(reason, **kw):
+		if diag is not None:
+			diag['reason'] = reason
+			diag.update(kw)
+		return None
+
 	if centers is None or centers.shape[0] < 3:
-		return None
+		return _fail('centers_lt3', n_centers=(0 if centers is None else int(centers.shape[0])))
 	if not np.isfinite(tp_sec) or tp_sec <= 0.5:
-		return None
+		return _fail('bad_tp', tp=float(tp_sec))
 	n_probe = min(len(probe_series), int(centers.shape[0]))
 	if n_probe < 3:
-		return None
+		return _fail('probe_lt3', n_probe=int(n_probe))
+	# R6.14：本函数内部只做一次序列→数组转换，供长度统计、基线筛选与互相关共用。
+	_pz = [_as_tz_pair(_s) for _s in probe_series]
+
+	def _plen(i):
+		_ap = _pz[i]
+		return 0 if _ap is None else int(_ap[0].size)
+
+	if diag is not None:
+		diag['n_probe'] = int(n_probe)
+		diag['lens'] = [_plen(i) for i in range(min(8, len(_pz)))]
+		diag['spans'] = [round(float(_pz[i][0][-1] - _pz[i][0][0]), 1)
+						 if (_pz[i] is not None and _pz[i][0].size > 1) else 0.0
+						 for i in range(min(8, len(_pz)))]
 	cx0 = float(np.mean(centers[:n_probe, 0]))
 	cy0 = float(np.mean(centers[:n_probe, 1]))
 	i_c = int(np.argmin(np.hypot(centers[:n_probe, 0] - cx0, centers[:n_probe, 1] - cy0)))
@@ -886,34 +1178,75 @@ def _estimate_probe_array_direction(
 			y_cands.append(i)
 
 	def _pick_baseline(cands, axis):
+		"""在基线门限内选**序列足够长**的最长基线。
+
+		R5.16：原实现只按"最长"选，会选到刚启用（序列不足 64 样本）的远格，
+		导致 `_pair_lag` 直接返回 None ⇒ probe_dir 无解。
+		实测 `[probe_dir] 无解 reason=pair_len_lt64_y d_x=7.0 d_y=6.0`。
+		现在先筛"序列长度 ≥ 64"的候选，再取其中最长；都太短才退回全部候选
+		（让 _pair_lag 自己判失败并给出诊断）。
+		"""
 		if not cands:
 			return -1
-		cands = sorted(cands, key=lambda i: float(centers[i, axis] - centers[i_c, axis]))
-		ok = [i for i in cands if float(centers[i, axis] - centers[i_c, axis]) <= max_baseline]
-		return int(ok[-1]) if ok else -1
+		ok = [i for i in cands
+			  if float(centers[i, axis] - centers[i_c, axis]) <= max_baseline]
+		if not ok:
+			return -1
+		long_ok = [i for i in ok if _plen(i) >= 64]
+		pool = long_ok if long_ok else ok
+		pool.sort(key=lambda i: float(centers[i, axis] - centers[i_c, axis]))
+		return int(pool[-1])
 
 	i_e = _pick_baseline(x_cands, 0)
 	i_n = _pick_baseline(y_cands, 1)
+	if diag is not None:
+		diag['n_xcand'] = len(x_cands)
+		diag['n_ycand'] = len(y_cands)
+		diag['max_baseline_m'] = round(max_baseline, 1)
 	if i_e < 0 or i_n < 0:
-		return None
+		return _fail('no_orthogonal_baseline', i_e=int(i_e), i_n=int(i_n))
 	d_x = float(centers[i_e, 0] - centers[i_c, 0])
 	d_y = float(centers[i_n, 1] - centers[i_c, 1])
 	if d_x <= 0.5 or d_y <= 0.5:
-		return None
+		return _fail('baseline_too_short', d_x=round(d_x, 2), d_y=round(d_y, 2))
+	if diag is not None:
+		diag['d_x'] = round(d_x, 2)
+		diag['d_y'] = round(d_y, 2)
 
-	def _pair_lag(i_a: int, i_b: int):
+	# ── R6.33：把时滞搜索窗收进**物理可能区间** ────────────────────────
+	# 平面波时滞 τ = d·cosθ/c，带通 f ∈ [band_lo, band_hi]·f_p ⇒
+	#   c ∈ [cp_p/band_hi, cp_p/band_lo]，cp_p = g·Tp/(2π)
+	# ⇒ 单轴 |τ| ≤ d·band_hi/cp_p。
+	# 旧实现硬编码 ±max_lag_sec(=12 s)：基线 7 m、Tp=5 s（cp_p=7.8 m/s）时
+	# 物理上只能 ±1.35 s，搜索窗宽了近 9 倍 ⇒ 噪声下几乎必然落到错误周期。
+	# 实测后果：Hs≈0.14 m 时 dir 在 ±180° 全域随机跳
+	# （7.7° → −73.5° → 73.2° → −115.9° → 104.7° → −85.0° …），
+	# 而它又是三口径融合的参考分支 ⇒ 整条浪向链路被拖乱。
+	cp_p = max(0.1, 9.80665 * float(tp_sec) / (2.0 * math.pi))
+	lag_lim_x = min(float(max_lag_sec), float(band_hi) * d_x / cp_p)
+	lag_lim_y = min(float(max_lag_sec), float(band_hi) * d_y / cp_p)
+	if diag is not None:
+		diag['cp_p'] = round(cp_p, 2)
+		diag['lag_lim'] = [round(lag_lim_x, 3), round(lag_lim_y, 3)]
+
+	def _pair_lag(i_a: int, i_b: int, tag: str = "x", lag_lim: float = None):
 		"""探针 b 相对 a 的传播时滞（秒）与归一化相关峰值。"""
-		sa = probe_series[i_a]
-		sb = probe_series[i_b]
-		if len(sa) < 64 or len(sb) < 64:
+		pa = _pz[i_a]
+		pb = _pz[i_b]
+		if _plen(i_a) < 64 or _plen(i_b) < 64:
+			if diag is not None:
+				diag['reason'] = 'pair_len_lt64_' + tag
+				diag['pair_len_' + tag] = [int(_plen(i_a)), int(_plen(i_b))]
 			return None
-		ta = np.array([t for t, _ in sa], dtype=float)
-		za = np.array([z for _, z in sa], dtype=float)
-		tb = np.array([t for t, _ in sb], dtype=float)
-		zb = np.array([z for _, z in sb], dtype=float)
+		ta, za = pa
+		tb, zb = pb
 		lo = max(ta[0], tb[0])
 		hi = min(ta[-1], tb[-1])
 		if hi - lo < min_span_sec:
+			if diag is not None:
+				diag['reason'] = 'pair_overlap_lt_' + tag
+				diag['pair_overlap_' + tag] = round(float(hi - lo), 1)
+				diag['min_span_sec'] = float(min_span_sec)
 			return None
 		d_med = float(np.median(np.diff(ta)))
 		dt = min(0.5, max(0.05, d_med))
@@ -935,8 +1268,13 @@ def _estimate_probe_array_direction(
 		den = float(np.std(a0) * np.std(b0))
 		if den <= 1e-9:
 			return None
-		ml = max(2, int(max_lag_sec / dt))
+		_lim = float(max_lag_sec) if lag_lim is None else float(lag_lim)
+		ml = max(2, int(_lim / dt))
 		if n_fft <= 2 * ml + 4:
+			if diag is not None:
+				diag['reason'] = 'series_too_short_for_lag_' + tag
+				diag['n_fft_' + tag] = int(n_fft)
+				diag['ml_' + tag] = int(ml)
 			return None
 
 		def cc(L: int) -> float:
@@ -947,14 +1285,18 @@ def _estimate_probe_array_direction(
 		L_best = max(range(-ml, ml + 1), key=cc)
 		cval = cc(L_best) / den
 		if cval < min_corr or abs(L_best) >= ml:
+			if diag is not None:
+				diag['reason'] = 'low_corr_' + tag
+				diag['corr_' + tag] = round(float(cval), 3)
+				diag['min_corr'] = float(min_corr)
 			return None
 		y0, y1, y2 = cc(L_best - 1), cc(L_best), cc(L_best + 1)
 		d2 = y0 - 2.0 * y1 + y2
 		sub = 0.5 * (y0 - y2) / d2 if abs(d2) > 1e-12 else 0.0
 		return (L_best + sub) * dt, cval
 
-	rx = _pair_lag(i_c, i_e)
-	ry = _pair_lag(i_c, i_n)
+	rx = _pair_lag(i_c, i_e, "x", lag_lim_x)
+	ry = _pair_lag(i_c, i_n, "y", lag_lim_y)
 	if rx is None or ry is None:
 		return None
 	tau_x, corr_x = rx
@@ -962,6 +1304,25 @@ def _estimate_probe_array_direction(
 	ux = tau_x / d_x
 	uy = tau_y / d_y
 	if abs(ux) < 1e-6 and abs(uy) < 1e-6:
+		return None
+	# ── R6.33：1/c 自洽性检查（强判据）──────────────────────────────
+	# ux = cosθ/c，uy = sinθ/c ⇒ |u| = 1/c 必须落在带通对应的相速区间内：
+	#   1/c ∈ [band_lo/cp_p, band_hi/cp_p]
+	# 这是**独立于方向**的物理约束：噪声给出的两条时滞几乎不可能同时满足
+	# 这个「斜边」关系，因此能一举滤掉随机跳变，而不依赖相关系数大小
+	# （实测低波高时 corr 仍可达 0.9 却是纯噪声）。
+	u_mag = math.hypot(ux, uy)
+	_tol = max(1.0, float(speed_tol))
+	u_lo = (float(band_lo) / cp_p) / _tol
+	u_hi = (float(band_hi) / cp_p) * _tol
+	if diag is not None:
+		diag['u_mag'] = round(float(u_mag), 5)
+		diag['u_win'] = [round(u_lo, 5), round(u_hi, 5)]
+	if not (u_lo <= u_mag <= u_hi):
+		if diag is not None:
+			diag['reason'] = 'phase_speed_inconsistent'
+			diag['u_mag'] = round(float(u_mag), 5)
+			diag['u_win'] = [round(u_lo, 5), round(u_hi, 5)]
 		return None
 	dir_deg = math.degrees(math.atan2(uy, ux))
 	return dir_deg, tau_x, tau_y, corr_x, corr_y, d_x, d_y
@@ -1000,6 +1361,8 @@ def update_and_publish_zero_crossing(
 	pub_probe_dir=None,
 	zc_probe_dir_enable: bool = True,
 	zc_probe_dir_period: float = 5.0,
+	zc_probe_dir_min_corr: float = 0.15,
+	zc_probe_dir_min_span_sec: float = 90.0,
 	zc_probe_grid_nx: int = 7,
 	zc_probe_grid_ny: int = 7,
 	zc_probe_partition: str = "kdtree",
@@ -1017,8 +1380,18 @@ def update_and_publish_zero_crossing(
 	zc_h13_c_int: float = 0.0,
 	zc_smooth_window_sec: float = 0.0,
 	zc_extrema_interp_enable: bool = False,
+	zc_smooth_max_support_frac: float = 0.0,
 	zc_box_grid_enable: bool = False,
 	zc_box_p_max: float = 0.5,
+	zc_box_step_m: float = 1.0,
+	zc_box_origin_x: float = 0.0,
+	zc_box_origin_y: float = -50.0,
+	zc_box_x_range: Optional[Tuple[float, float]] = (0.0, 100.0),
+	zc_box_y_range: Optional[Tuple[float, float]] = (-50.0, 50.0),
+	zc_box_decim_sec: float = 1.0,
+	zc_box_max_probes: int = 64,
+	zc_box_drop_after: int = 200,
+	compute_metrics: bool = True,
 ) -> Optional[Tuple[float, float]]:
 	"""更新代表性水位时间序列并用零上跨法计算 Hs/Tp 后发布（基于原始点云）。
 
@@ -1128,21 +1501,71 @@ def update_and_publish_zero_crossing(
 			_r_adapt = min(_r_adapt, 0.5 * max(_span_x, _span_y))  # 上限为半域宽
 			probe_r_arr = np.unique(np.append(probe_r_arr, _r_adapt))  # 升序插入，最小优先
 
-	# R5.11：固定栅格模式——盒集合由点云自身决定，不再走自动/手写盒心。
+	# R5.11：固定栅格模式——盒集合由先验栅格决定，盒心为全局格心，不随帧漂移。
 	_grid_mode = False
 	if zc_box_grid_enable and isinstance(zc_series, dict) and BoxSeriesStore is not None:
 		_store = zc_series.get("box_store")
 		if _store is None:
-			_store = BoxSeriesStore(p_max=zc_box_p_max, keep_sec=win)
+			_store = BoxSeriesStore(
+				p_max=zc_box_p_max, keep_sec=win,
+				step_m=float(zc_box_step_m),
+				origin_x=float(zc_box_origin_x),
+				origin_y=float(zc_box_origin_y),
+				decim_sec=float(zc_box_decim_sec),
+				x_range=zc_box_x_range, y_range=zc_box_y_range,
+				drop_after_misses=int(zc_box_drop_after))
 			zc_series["box_store"] = _store
 		_store.append_frame(t_now, x, y, z_raw)
 		_store.prune(t_now)
-		centers, _grid_series, _grid_degraded = resolve_grid_probe_sets(
-			_store, zc_probe_centers)
+		# 首次解析出的盒集合作为“上一轮选中集”：有样本的保留，不足上限时补齐。
+		# （不能用一次性冻结：注销掉的盒会让集合只减不增，最终退化为单探针）
+		_prev = zc_series.get("box_keys")
+		centers, _grid_series, _grid_degraded, _keys = resolve_grid_probe_sets(
+			_store, zc_probe_centers,
+			max_boxes=int(zc_box_max_probes), frozen_keys=_prev)
+		if _keys:
+			zc_series["box_keys"] = list(_keys)
 		# 下游按 deque 使用（popleft 滑窗截断），此处统一转换
 		zc_series["probe_series"] = [deque(s) for s in _grid_series]
 		zc_series["grid_degraded"] = bool(_grid_degraded)
 		_grid_mode = True
+		# 决定性诊断：占用格数 / 每格样本数 / 时间跨度 / 帧间隔。
+		# 用于区分「格没被命中」和「序列被 gap 规则重置」两种原因。
+		try:
+			import rospy as _rp3
+			_tracked = len(getattr(_store, "_frames", {}))
+			_lens = [len(_store.series(k)) for k in list(_keys)[:6]]
+			_span = 0.0
+			_dbg = "n/a"
+			if _keys:
+				_k0 = _keys[0]
+				_s0 = _store.series(_k0)
+				if len(_s0) >= 2:
+					_span = float(_s0[-1][0] - _s0[0][0])
+				_dbg = ("k=(%d,%d) n=%d s0=%.2f s1=%.2f last_t=%.2f "
+						"last_smp=%.2f frames=%d miss=%d") % (
+					_k0[0], _k0[1], len(_s0),
+					(float(_s0[0][0]) if _s0 else float("nan")),
+					(float(_s0[-1][0]) if _s0 else float("nan")),
+					float(_store._last_t.get(_k0, float("nan"))),
+					float(_store._last_sample_t.get(_k0, float("nan"))),
+					int(_store._frames.get(_k0, 0)),
+					int(_store._miss.get(_k0, 0)))
+			_rp3.loginfo_throttle(
+				30.0,
+				"[BOXDIAG] tracked=%d selected=%d lens=%s span=%.1fs t_now=%.2f "
+				"hit=%d in_region=%d x=[%.1f,%.1f] y=[%.1f,%.1f] pts=%d | %s",
+				_tracked, len(_keys), _lens, _span, float(t_now),
+				int(getattr(_store, "last_n_hit", -1)),
+				int(getattr(_store, "last_n_in_region", -1)),
+				getattr(_store, "last_bbox", (0, 0, 0, 0, 0))[0],
+				getattr(_store, "last_bbox", (0, 0, 0, 0, 0))[1],
+				getattr(_store, "last_bbox", (0, 0, 0, 0, 0))[2],
+				getattr(_store, "last_bbox", (0, 0, 0, 0, 0))[3],
+				int(getattr(_store, "last_bbox", (0, 0, 0, 0, 0))[4]),
+				_dbg)
+		except Exception:
+			pass
 
 	# 兼容：zc_series 现在优先使用 dict 容器，内部维护多条探针序列。
 	if isinstance(zc_series, dict):
@@ -1309,15 +1732,31 @@ def update_and_publish_zero_crossing(
 			zc_series["active_probe_waves"] = 0
 		return None
 
+	# R6.14：至此帧累积（box_store.append_frame / 探针序列滑窗）已全部完成。
+	# compute_metrics=False 时在此提前返回，只摘掉昂贵的逐探针指标计算，
+	# **不影响**序列的积累速率（曾经把整个函数节流，导致探针序列采样率
+	# 降到 1/3、ZC 真出现偏差）。
+	if not compute_metrics:
+		return None
+
 	base_min_waves = max(1, int(zc_min_waves))
 	probe_spec_on = bool(zc_probe_spec_enable)
 	probe_metrics_all = []
 	spec_series_cache = []  # (idx, t_arr, z_arr)：供多探针汇总谱复用，避免二次抽取
-	for i, series in enumerate(probe_series):
-		if len(series) < 8:
+	# R6.14：探针序列在本轮只对 (t,z) 元组做一次 numpy 转换，
+	# 后续逐探针指标 / 集合谱 / 4σ / SIG / 探针阵向全部复用这批数组
+	# （原先各自转换 5 遍，每遍 120 探针 × ~3000 样本的纯 Python 解包）。
+	# 门槛取 8 样本（最宽松的使用者），下游函数自己按需再做尺寸判断。
+	_probe_arrays = []
+	for _s in probe_series:
+		if _s is None or len(_s) < 8:
+			_probe_arrays.append(None)
 			continue
-		t_arr = np.array([t for t, _ in series], dtype=float)
-		z_arr = np.array([zv for _, zv in series], dtype=float)
+		_probe_arrays.append(_as_tz_pair(_s))
+	for i, _parr in enumerate(_probe_arrays):
+		if _parr is None:
+			continue
+		t_arr, z_arr = _parr
 		metrics = _compute_probe_metrics(
 			t_arr,
 			z_arr,
@@ -1328,6 +1767,7 @@ def update_and_publish_zero_crossing(
 			compute_spectrum=probe_spec_on,
 			zc_smooth_window_sec=zc_smooth_window_sec,
 			zc_extrema_interp_enable=zc_extrema_interp_enable,
+			zc_smooth_max_support_frac=zc_smooth_max_support_frac,
 		)
 		if metrics is None:
 			continue
@@ -1399,6 +1839,7 @@ def update_and_publish_zero_crossing(
 	h_env_mode = "base"
 	hs_sorted = [float("nan")] * 5
 	hm0_sorted = [float("nan")] * 5
+	# _probe_arrays 已在逐探针指标段之前构建。
 	# 集合谱提前计算：既作为 Hm0/Tp 主口径，也在逐探针谱缺失时充当海况门限
 	_hm0_ens = float("nan")
 	_tp_ens = float("nan")
@@ -1406,53 +1847,65 @@ def update_and_publish_zero_crossing(
 	if zc_ensemble_enable:
 		try:
 			from wave_reconstruction_method_probe_grid import _probe_spectrum as _ens_spec_fn
-			_ens = _ens_spec_fn(probe_series, zc_min_period, zc_max_period)
+			_ens = _ens_spec_fn(_probe_arrays, zc_min_period, zc_max_period)
 		except Exception:
 			_ens = None
 		if _ens is not None:
 			_hm0_ens = float(_ens[0])
 			_tp_ens = float(_ens[1])
 			_n_ens = int(_ens[2])
+			# ── R6.29：把集合谱完整结果缓存起来，供 probe_grid（pg 口径）复用 ──
+			# 动机：`pg_tp_spec_s` 与 `zc_tp_spec_s` 此前各调一次
+			# `_probe_spectrum()` 且输入是**同一份** probe_series、参数也相同，
+			# 唯一差别是调用时刻（zc 1 Hz / pg 20 s 节流）⇒ 两者 95% 完全相等、
+			# 5% 因 span 抖动导致频率网格变化而挪格（最大差 16.7 s）。
+			# 那是纯粹的重算浪费 + 网格抖动伪差，不是两个独立口径。
+			# 现改为：zc 算一次并存缓存，pg 直接读（zc 1 Hz ⇒ pg 读到的 ≤1 s 新鲜）。
+			if isinstance(zc_series, dict):
+				import time as _time_mod
+				zc_series["ensemble_spec"] = {
+					# wall clock：pg 侧用同一个进程的 wall clock 做新鲜度比较，
+					# 不依赖探针时间戳（后者可能是空/None，取值易崩）。
+					"t": float(_time_mod.time()),
+					"hm0": float(_hm0_ens),
+					"tp": float(_tp_ens),
+					"n_probes": int(_n_ens),
+					"freqs": _ens[3] if len(_ens) > 3 else None,
+					"S": _ens[4] if len(_ens) > 4 else None,
+				}
 
-	# 时间序列 σ：逐探针 η(t) 的时间标准差，物理上无条件等于 √m0
-	# （不受"主波长 vs 视场尺度"约束，故与上面的空间快照 σ 互为对照）
+	# R6.14：探针序列只转换成数组一次，供 4σ 与 SIG 共用（原先各自转换一遍）。
+	# _probe_arrays 已在集合谱前构建完成。
 	_hs_ts = float("nan")
 	_sigma_ts = float("nan")
 	_n_ts = 0
-	if zc_hs_ts_enable and probe_series:
-		try:
-			from wave_reconstruction_method_probe_grid import time_series_sigma as _ts_sigma_fn
-			_ts = _ts_sigma_fn(probe_series, zc_hs_ts_min_span_sec, zc_hs_ts_detrend)
-		except Exception:
-			_ts = None
-		if _ts is not None:
-			_hs_ts = float(_ts[0])
-			_sigma_ts = float(_ts[1])
-			_n_ts = int(_ts[2])
-	# 时域 SIG：与上面 4σ 同源（同一批探针时序），但用"幅值上尾"口径，
-	# 再经半正态解析常数换算（非经验系数）。二者互为交叉校验。
 	_hs_tdsig = float("nan")
 	_a_tdsig = float("nan")
 	_sigma_tdsig = float("nan")
 	_n_tdsig = 0
 	_span_tdsig = float("nan")
 	_nsamp_tdsig = 0
-	if zc_hs_tdsig_enable and probe_series:
+	if (zc_hs_ts_enable or zc_hs_tdsig_enable) and probe_series:
 		try:
-			from wave_reconstruction_method_probe_grid import time_series_sig as _td_fn
-			_td = _td_fn(
-				probe_series, zc_hs_ts_min_span_sec,
-				zc_hs_tdsig_top_frac, zc_hs_ts_detrend,
-			)
+			from wave_reconstruction_method_probe_grid import (
+				time_series_sigma_and_sig as _ss_fn)
+			_ss = _ss_fn(_probe_arrays, zc_hs_ts_min_span_sec,
+						 zc_hs_tdsig_top_frac, zc_hs_ts_detrend)
 		except Exception:
-			_td = None
-		if _td is not None:
-			_hs_tdsig = float(_td[0])
-			_a_tdsig = float(_td[1])
-			_sigma_tdsig = float(_td[2])
-			_n_tdsig = int(_td[3])
-			_span_tdsig = float(_td[4])
-			_nsamp_tdsig = int(_td[5])
+			_ss = None
+		if _ss is not None:
+			_hs4, _sig_med, _hs_td, _a_sig, _sig_pool, _n_pr, _span_med, _n_samp = _ss
+			if zc_hs_ts_enable:
+				_hs_ts = float(_hs4)
+				_sigma_ts = float(_sig_med)
+				_n_ts = int(_n_pr)
+			if zc_hs_tdsig_enable:
+				_hs_tdsig = float(_hs_td)
+				_a_tdsig = float(_a_sig)
+				_sigma_tdsig = float(_sig_pool)
+				_n_tdsig = int(_n_pr)
+				_span_tdsig = float(_span_med)
+				_nsamp_tdsig = int(_n_samp)
 	if fusion_mode in ("adaptive", "auto"):
 		hs_h13_fused, hm0_fused, hs_fusion_mode_used, hs_rel_spread = _adaptive_fuse_height_metrics(
 			probe_metrics,
@@ -1562,9 +2015,39 @@ def update_and_publish_zero_crossing(
 					# 依次回退 Tp_zc（时域上跨零点）→ 8.0s 常数，保证测向不被饿死
 					_tp_for_dir = float(t_p_spec_fused) if (np.isfinite(t_p_spec_fused) and t_p_spec_fused > 0.5) else (
 						float(t_p_fused) if (np.isfinite(t_p_fused) and t_p_fused > 0.5) else 8.0)
-					dir_result = _estimate_probe_array_direction(probe_series, centers, _tp_for_dir)
+					_pdir_diag = {}
+					dir_result = _estimate_probe_array_direction(
+						_probe_arrays, centers, _tp_for_dir,
+						min_span_sec=float(zc_probe_dir_min_span_sec),
+						min_corr=float(zc_probe_dir_min_corr),
+						diag=_pdir_diag)
 				except Exception:
 					dir_result = None
+					_pdir_diag = {"reason": "exception"}
+				try:
+					import rospy as _rpd
+					if dir_result is None:
+						_rpd.logwarn_throttle(
+							20.0,
+							"[probe_dir] 无解 reason=%s tp=%.2f n_probe=%s dx=%s dy=%s "
+							"x_cand=%s y_cand=%s max_base=%s corr=(%s,%s) ov=(%s,%s)",
+							str(_pdir_diag.get("reason", "?")), float(_tp_for_dir),
+							_pdir_diag.get("n_probe", -1), _pdir_diag.get("d_x", -1),
+							_pdir_diag.get("d_y", -1), _pdir_diag.get("n_xcand", -1),
+							_pdir_diag.get("n_ycand", -1),
+							_pdir_diag.get("max_baseline_m", -1),
+							_pdir_diag.get("corr_x", -1), _pdir_diag.get("corr_y", -1),
+							_pdir_diag.get("pair_overlap_x", -1),
+							_pdir_diag.get("pair_overlap_y", -1))
+					else:
+						_rpd.loginfo_throttle(
+							20.0,
+							"[probe_dir] 有解 dir=%.1f° dx=%.2f dy=%.2f corr=(%.2f,%.2f)",
+							float(dir_result[0]), float(dir_result[5]),
+							float(dir_result[6]), float(dir_result[3]),
+							float(dir_result[4]))
+				except Exception:
+					pass
 				if dir_result is not None:
 					_dir_deg, _tau_x, _tau_y, _cx, _cy, _dx, _dy = dir_result
 					zc_series["probe_dir_deg"] = float(_dir_deg)

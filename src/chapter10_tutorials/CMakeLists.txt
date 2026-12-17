@@ -186,6 +186,7 @@ link_directories(${PCL_LIBRARY_DIRS})
 catkin_install_python(PROGRAMS
   msg/receive_image.py
   msg/send_image.py
+  src/wave_aisstream_bridge.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

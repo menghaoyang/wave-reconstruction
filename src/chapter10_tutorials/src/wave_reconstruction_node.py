@@ -60,19 +60,12 @@ class LivoxWaveProcessor:
 		self.rot_angles_deg = np.zeros(3, dtype=np.float32)
 		self.rot_angles_ok = False
 		self.rot_sync_enable = bool(rospy.get_param("~rot_sync_enable", True))
-		#!/usr/bin/env python3
-		"""轻量入口：转到 wave_reconstruction.main。"""
-
-		from wave_reconstruction import main
-
-
-		if __name__ == "__main__":
-			main()
-				"/livox/lidar", PointCloud2, self._callback, queue_size=1
-			)
-			self.sub_rot = rospy.Subscriber(
-				self.rot_topic, Float32MultiArray, self._on_rot_angles, queue_size=1
-			)
+		self.sub_lidar = rospy.Subscriber(
+			"/livox/lidar", PointCloud2, self._callback, queue_size=1
+		)
+		self.sub_rot = rospy.Subscriber(
+			self.rot_topic, Float32MultiArray, self._on_rot_angles, queue_size=1
+		)
 		# 定时兜底：若时间戳未推进或极端情况，仍每秒尝试完成一次分析。
 		self.timer = rospy.Timer(rospy.Duration(1.0), self._on_timer)
 

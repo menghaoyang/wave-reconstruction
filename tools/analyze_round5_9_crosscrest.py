@@ -24,7 +24,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from wave_truth import (circular_diff, dense_area_h13, dense_area_sigma4,  # noqa: E402
-                        true_dual_peaks)
+                        dense_probe_h13, true_dual_peaks)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVAL = os.path.join(ROOT, "wave_eval")
@@ -192,24 +192,30 @@ def analyze_cell(prefix_path, lo, hi, stride):
             target += stride
             continue
         x_lo, x_hi = GRID[cell]
-        truth_h13 = dense_area_h13(comps, target, x_min=x_lo, x_max=x_hi,
-                                   y_min=x_lo, y_max=x_hi, grid_n=5)
+        # ZC 融合真值：逐探针算 H1/3 再取中位，与估计器 zc_h13_m 的算子顺序一致。
+        # 旧实现用“先空间中位、后 H1/3”，R5.11 已证明该算子随孔径变化，会在 h05
+        # 短峰上伪造 +15~+24% 的“误差”，不能作为 ZC 的判据。
+        truth_h13 = dense_probe_h13(comps, target, x_min=x_lo, x_max=x_hi,
+                                    y_min=x_lo, y_max=x_hi, grid_n=5)
+        truth_area_h13 = dense_area_h13(comps, target, x_min=x_lo, x_max=x_hi,
+                                        y_min=x_lo, y_max=x_hi, grid_n=5)
         truth_m0 = dense_area_sigma4(comps, target, x_min=x_lo, x_max=x_hi,
                                      y_min=x_lo, y_max=x_hi, grid_n=5)
-        records.append((row, truth_h13, truth_m0))
+        records.append((row, truth_h13, truth_m0, truth_area_h13))
         target += stride
 
     if not records:
         return None
 
+    # 真值索引：0 = 逐探针 H1/3（匹配 ZC 融合），1 = 4σ/m0，2 = 面积中位 H1/3（旧口径）
     def rel(row_key, truth_index):
         vals = []
-        for row, t13, tm0 in records:
+        for row, t13, tm0, tarea in records:
             try:
                 est = float(row[row_key])
             except (KeyError, ValueError):
                 continue
-            truth = t13 if truth_index == 0 else tm0
+            truth = (t13, tm0, tarea)[truth_index]
             if math.isfinite(est) and truth and truth > 0:
                 vals.append(100.0 * (est / truth - 1.0))
         return statistics.median(vals) if vals else float("nan")
@@ -224,11 +230,13 @@ def analyze_cell(prefix_path, lo, hi, stride):
         "ens_hm0": median_echo_window(grid, 0, lo, hi, sim_t0, sim_t1),
     }
     ens = hs_errors.pop("ens_hm0")
-    truth_m0_med = statistics.median([t for _, _, t in records if t])
+    truth_m0_med = statistics.median([t for _, _, t, _ in records if t])
     hs_errors["ens_hm0"] = 100.0 * (ens / truth_m0_med - 1.0) if math.isfinite(ens) else float("nan")
 
     lse_hm0 = median_echo_window(lse, 2, lo, hi, sim_t0, sim_t1)
     hs_errors["lse_hm0"] = 100.0 * (lse_hm0 / truth_m0_med - 1.0) if math.isfinite(lse_hm0) else float("nan")
+    # 旧面积真值下的 ZC 误差，用于量化“真值算子”本身的贡献
+    hs_errors["zc_area_truth"] = rel("zc_h13_m", 2)
 
     tp1_true, tp2_true = true_dual_peaks(CELL_HS[cell])
     tp_ens = (median_echo_window(dual, 0, lo, hi, sim_t0, sim_t1),
@@ -303,6 +311,20 @@ def print_paired(rows):
                 print(f"{cell:4s}  {cal:11s} {n:3d} {mean:8.2f} {lo_:7.2f} {hi_:8.2f}")
 
 
+def print_zc_truth_sensitivity(rows):
+    """同一 ZC 估计，仅换真值算子时的误差差（pp）——量化真值定义带来的表观偏差。"""
+    print("\n=== ZC: fused-probe truth vs area-median truth (%) ===")
+    print("cell crest  fused  area   delta_pp")
+    for cell in sorted({r["cell"] for r in rows}):
+        for crest in ("long", "short"):
+            sub = [r for r in rows if r["cell"] == cell and r["crest"] == crest]
+            if not sub:
+                continue
+            fused = statistics.median([r["hs"]["zc"] for r in sub])
+            area = statistics.median([r["hs"]["zc_area_truth"] for r in sub])
+            print(f"{cell:4s} {crest:5s}  {fused:6.2f} {area:6.2f} {area - fused:8.2f}")
+
+
 def print_valid(rows):
     print("\n=== direction valid rate (published / expected) ===")
     print("cell crest  lse   probe  grad")
@@ -338,6 +360,7 @@ def main(argv):
         if any(r["crest"] == crest for r in rows):
             print_table(rows, crest)
     print_paired(rows)
+    print_zc_truth_sensitivity(rows)
     print_valid(rows)
     return 0
 

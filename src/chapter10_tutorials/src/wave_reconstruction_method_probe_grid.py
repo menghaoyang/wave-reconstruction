@@ -259,9 +259,10 @@ def _probe_spectrum(
 	# 时谱算不出，但方差仍然可估。阈值放到 8 个样本。
 	probe_var = []
 	for series in series_list:
-		if series is None or len(series) < 8:
+		_ap = _as_tz_arrays(series)
+		if _ap is None or _ap[0].size < 8:
 			continue
-		_z = np.array([zz for _, zz in series], dtype=float)
+		_z = _ap[1]
 		_v = float(np.var(_z))
 		if np.isfinite(_v) and _v > 0.0:
 			probe_var.append(_v)
@@ -291,9 +292,10 @@ def _probe_spectrum(
 	# ★ dt 探测不能带 span 门槛：否则 span<seg_sec 时 dt_ref 永远为 None，
 	#   自适应段长逻辑（下方 seg_eff）根本到不了。这里只按"序列足够长"探测。
 	for series in series_list:
-		if series is None or len(series) < 16:
+		_ap = _as_tz_arrays(series)
+		if _ap is None or _ap[0].size < 16:
 			continue
-		t_arr = np.array([t for t, _ in series], dtype=float)
+		t_arr = _ap[0]
 		if t_arr.size < 2:
 			continue
 		d_med = float(np.median(np.diff(t_arr)))
@@ -311,9 +313,10 @@ def _probe_spectrum(
 	#   span−2·dt（保底 0.70×seg_sec），只留一个硬下限不留抖动阈值。
 	span_avail = 0.0
 	for series in series_list:
-		if series is None or len(series) < 64:
+		_ap = _as_tz_arrays(series)
+		if _ap is None or _ap[0].size < 64:
 			continue
-		_s = float(series[-1][0] - series[0][0])
+		_s = float(_ap[0][-1] - _ap[0][0])
 		if _s > span_avail:
 			span_avail = _s
 	seg_min = 0.70 * float(seg_sec)
@@ -327,10 +330,10 @@ def _probe_spectrum(
 	for series in series_list:
 		# 与上面的 dt 探测同一套准入条件：空/过短探针必须跳过，
 		# 否则 t_arr[-1] 会 IndexError（原先无守卫，任一空探针即静默导致集合谱失效）
-		if series is None or len(series) < 64:
+		_ap = _as_tz_arrays(series)
+		if _ap is None or _ap[0].size < 64:
 			continue
-		t_arr = np.array([t for t, _ in series], dtype=float)
-		z_arr = np.array([z for _, z in series], dtype=float)
+		t_arr, z_arr = _ap
 		if t_arr.size < 2 or t_arr[-1] - t_arr[0] < seg_eff:
 			continue
 		tg = np.arange(t_arr[0], t_arr[-1], dt_ref)
@@ -397,8 +400,34 @@ def _probe_spectrum(
 	band = np.where((freqs >= f_lo) & (freqs <= f_hi))[0]
 	if band.size < 2:
 		return hm0, float("nan"), n_probes_spec, freqs, S
-	idx = int(band[np.argmax(S[band])])
-	tp = 1.0 / max(freqs[idx], 1e-9)
+	ipk = int(band[int(np.argmax(S[band]))])
+	f_pk = float(freqs[ipk])
+	# ── R6.29：抛物线峰位插值 ────────────────────────────────────────
+	# 原先 `tp = 1/f[argmax]` 直接取网格点，Tp 只能落在离散值上。
+	# 网格间隔 df = fs/n_seg ≈ 2/590 = 0.00339 Hz，在 Tp=16~20 s 处
+	# 对应台阶 0.8~1.2 s（相对 5~6%）—— 这是 Tp 历史取值只有 ~1100 个
+	# 不同值的**唯一**原因（不是卡死）。实测 19.667/18.438/17.353/15.526/
+	# 14.750 s 全部精确落在 (f−fmin)/df 的整数倍上。
+	#
+	# 三点抛物线插值把台阶降到 ~0.1 s，零额外计算开销。判据与 LSE 的
+	# `_parab_tp` 一致：只在峰位于**带内**（两侧都有邻点）时插值；贴边时
+	# 保持网格值（集合谱无 tp_edge 门控，贴边值由下游波陡判据兜底）。
+	_inside = (ipk > int(band[0]) and ipk < int(band[-1])
+	           and 0 < ipk < S.size - 1)
+	if _inside and float(S[ipk]) > 0.0:
+		y0, y1, y2 = float(S[ipk - 1]), float(S[ipk]), float(S[ipk + 1])
+		den = y0 - 2.0 * y1 + y2
+		if abs(den) > 1e-30:
+			dd = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
+			f_pk = float(freqs[ipk] + dd * df)
+	tp = 1.0 / max(f_pk, 1e-9)
+	if diag is not None:
+		diag.update({
+			"tp_grid_s": float(1.0 / max(float(freqs[ipk]), 1e-9)),
+			"tp_interp_s": float(tp),
+			"tp_ipk": int(ipk),
+			"tp_at_edge": bool(not _inside),
+		})
 	return hm0, float(tp), n_probes_spec, freqs, S
 
 
@@ -608,10 +637,11 @@ def mean_upcrossing_period(series_list, min_period: float = 1.0, max_period: flo
 	total_cross = 0
 	total_time = 0.0
 	for series in series_list:
-		if series is None or len(series) < 64:
+		# R6.14：支持调用方预转换的 (t_arr, z_arr)，避免重复解包。
+		_ap = _as_tz_arrays(series)
+		if _ap is None or _ap[0].size < 64:
 			continue
-		t_arr = np.array([t for t, _ in series], dtype=float)
-		z_arr = np.array([z for _, z in series], dtype=float)
+		t_arr, z_arr = _ap
 		span = t_arr[-1] - t_arr[0]
 		if span < 60.0:
 			continue
@@ -624,6 +654,143 @@ def mean_upcrossing_period(series_list, min_period: float = 1.0, max_period: flo
 	if total_cross < 2 or total_time <= 0.0:
 		return None
 	return float(total_time / float(total_cross))
+
+
+def _as_tz_arrays(item):
+	"""把单个探针序列统一成 (t_arr, z_arr)。
+
+	支持两种输入：
+	  ① 元素为 (t, z) 元组的序列（历史格式，内部转换）；
+	  ② (t_arr, z_arr) 两个 ndarray 的元组（调用方已预转换，直接复用）。
+	R6.14：让同一批探针数据在多个口径之间只转换一次。
+	"""
+	if item is None:
+		return None
+	if (isinstance(item, tuple) and len(item) == 2
+			and isinstance(item[0], np.ndarray) and isinstance(item[1], np.ndarray)):
+		return item[0], item[1]
+	try:
+		t_arr = np.array([p[0] for p in item], dtype=float)
+		z_arr = np.array([p[1] for p in item], dtype=float)
+	except (TypeError, IndexError, ValueError):
+		return None
+	return t_arr, z_arr
+
+
+def time_series_sigma_and_sig(
+	series_list,
+	min_span_sec: float = 60.0,
+	top_frac: float = 1.0 / 3.0,
+	detrend_linear: bool = False,
+	whiten: bool = True,
+):
+	"""一次遍历同时给出「时域 4σ」与「时域 SIG」（R6.14 合并）。
+
+	原先 `time_series_sigma` 与 `time_series_sig` 各自对同一批探针序列做
+	「转换 → 剔除非有限 → 去趋势 → 求 σ」，前处理完全相同；本函数合并为
+	一次遍历，数值口径与两者各自独立实现**完全一致**（`whiten=False` 时）：
+
+	  · 4σ ：逐探针 σ_i = sqrt(mean(z_i²))，取**中位** ⇒ Hs = 4·median(σ_i)
+	  · SIG：汇总跨探针跨时间的 |z| ⇒ σ_pool = sqrt(mean(z²))，
+	          A_sig = top-frac 均值 ⇒ Hs = 4·A_sig / HALF_NORMAL_TOP13
+
+	R6.15 SIG 静海偏高修复（``whiten=True``，默认）
+	------------------------------------------------
+	**缺陷**：旧 SIG 把各探针的 |z| **直接拼在一起**取 top-frac 均值，再用
+	``1.4991·σ_pool`` 换算。半正态关系 ``E[top1/3|N(0,σ²)|] = 1.4991σ`` 只对
+	**单一 σ 的高斯分布**成立。探针之间有增益差异时（σ_i 不一致），合并分布的
+	上尾样本会**优先由高 σ 探针贡献** ⇒ top-frac 均值 > 1.4991·σ_pool。
+	而 σ_pool = sqrt(mean(σ_i²)) 是 σ_i 的 **RMS**，恒 ≥ median(σ_i)。
+	两个效应同向叠加，探针 σ 离散度越大偏得越多。
+
+	实测（同一时刻比值 SIG/4σ）：Hs 0.45 m 时 +0.4%，0.19 m 时 +16%，0.135 m
+	时 +20%；同期 ``σ_pool/median(σ_i)`` 由 1.09 升到 1.36 —— 静海时本底噪声/
+	响应差异在总 σ 中占比变大，正是该偏差的驱动量。
+
+	**修复**：先按各探针自身 σ_i 把序列**白化**（u = z/σ_i），再在白化空间里
+	汇总取 top-frac 均值 A_frac，最后乘回 **median(σ_i)**：
+
+	    Hs_SIG = 4 · A_frac / 1.4991 · median(σ_i)
+
+	  · 各探针都高斯 ⇒ A_frac ≡ 1.4991 ⇒ Hs_SIG ≡ 4·median(σ_i) = 4σ（与 4σ 同
+	    估计量、同融合口径，且保留跨探针汇总的样本量优势）；
+	  · 波形非高斯（真实海浪有正偏度）⇒ A_frac > 1.4991，SIG 才高于 4σ ——
+	    这才是该口径应有的、有物理含义的信息，而不是探针增益差异。
+
+	返回 (hs_4sigma, sigma_med, hs_tdsig, a_sig, sigma_pool,
+	      n_probes, span_med, n_samples)；无有效探针返回 None。
+	``a_sig`` / ``sigma_pool`` 仍按**物理幅值**报告（已乘回 sigma_med），
+	与旧口径同量纲可比。
+	"""
+	sigmas = []
+	chunks = []
+	spans = []
+	for item in series_list:
+		arrays = _as_tz_arrays(item)
+		if arrays is None:
+			continue
+		t_arr, z_arr = arrays
+		if t_arr.size < 64 or z_arr.size < 64:
+			continue
+		span = float(t_arr[-1] - t_arr[0])
+		if span < float(min_span_sec):
+			continue
+		ok = np.isfinite(t_arr) & np.isfinite(z_arr)
+		if ok.sum() < 64:
+			continue
+		t_arr = t_arr[ok]
+		z_arr = z_arr[ok]
+		if detrend_linear:
+			at = np.vstack([t_arr, np.ones_like(t_arr)]).T
+			coef, *_ = np.linalg.lstsq(at, z_arr, rcond=None)
+			z_arr = z_arr - at @ coef
+		else:
+			z_arr = z_arr - float(np.mean(z_arr))
+		sig_local = float(np.sqrt(np.mean(z_arr ** 2)))
+		if np.isfinite(sig_local) and sig_local > 0.0:
+			sigmas.append(sig_local)
+			if whiten:
+				# 白化：先归一到各自 σ_i，消除探针间增益差异对合并上尾的污染
+				chunks.append(np.abs(z_arr) / sig_local)
+			else:
+				chunks.append(np.abs(z_arr))
+		elif not whiten:
+			chunks.append(np.abs(z_arr))
+		spans.append(span)
+
+	if not sigmas or not chunks:
+		return None
+	sigma_med = float(np.median(sigmas))
+	hs_4sigma = 4.0 * sigma_med
+
+	pool = np.concatenate(chunks)
+	pool = pool[np.isfinite(pool)]
+	if pool.size < 64:
+		return None
+	sigma_pool = float(np.sqrt(np.mean(pool ** 2)))
+	if (not np.isfinite(sigma_pool)) or sigma_pool <= 0.0:
+		return None
+	frac = min(1.0, max(0.05, float(top_frac)))
+	k = max(1, int(np.ceil(pool.size * frac)))
+	a_pool = float(np.mean(np.sort(pool)[::-1][:k]))
+	if whiten:
+		# a_pool 是白化空间的无量纲上尾均值；乘回 median(σ_i) 得到等效物理幅值。
+		# 各探针高斯时 a_pool ≡ HALF_NORMAL_TOP13 ⇒ Hs_SIG ≡ 4·median(σ_i)。
+		a_sig = float(a_pool * sigma_med)
+		sigma_pool = float(sigma_pool * sigma_med)
+	else:
+		a_sig = a_pool
+	hs_tdsig = 4.0 * a_sig / HALF_NORMAL_TOP13
+	return (
+		float(hs_4sigma),
+		float(sigma_med),
+		float(hs_tdsig),
+		float(a_sig),
+		float(sigma_pool),
+		int(len(sigmas)),
+		float(np.median(spans)) if spans else float("nan"),
+		int(pool.size),
+	)
 
 
 def time_series_sigma(
