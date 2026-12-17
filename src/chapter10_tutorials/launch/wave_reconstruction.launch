@@ -42,7 +42,8 @@
   <arg name="sig_local_expected_band_online_freeze_drift_thresh" default="0.03" />
   <arg name="sig_local_expected_band_online_unfreeze_window_sec" default="180.0" />
   <arg name="sig_local_expected_band_online_unfreeze_drift_thresh" default="0.06" />
-  <arg name="rotation_deg" default="15.0" />
+  <!-- Fixed tilt measured from the Livox IMU pitch median. -->
+  <arg name="rotation_deg" default="40.16" />
 
   <!-- 旋转同步/补偿开关：
     - rot_compensate_enable：在处理端应用输入旋转补偿。

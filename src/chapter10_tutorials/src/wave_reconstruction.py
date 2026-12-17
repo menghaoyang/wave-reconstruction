@@ -12,7 +12,7 @@
 - 输出: /wave/direction_spectrum (Float32MultiArray, layout 含 freq 维度)
 
 可选参数（私有参数）：
-~rotation_deg (float, default: 15.0)   绕 Y 轴顺时针旋转角度（度）
+~rotation_deg (float, default: 40.16)  静态纵倾角（绕 Y 轴，度；两路 IMU 实测 Livox pitch 中位数约 40.16°）
 ~grid_resolution (int, default: 128)    FFT 网格分辨率
 ~cutoff (float, default: 0.12)         归一化低通截止 (0-0.5)
 ~save_pcd (bool, default: False)       是否保存 B 队列输入点云的 PCD
@@ -334,7 +334,7 @@ class LivoxWaveProcessor:
 	"""处理 Livox 点云，旋转、择优、FFT 方向谱、发布指标。"""
 
 	def __init__(self) -> None:
-		self.rotation_deg = float(rospy.get_param("~rotation_deg", 15.0))  # 固定绕 Y 轴旋转角度(度)
+		self.rotation_deg = float(rospy.get_param("~rotation_deg", 40.16))  # 静态纵倾角(度)，实测 Livox pitch 中位数约 40.16°
 		# IMU 安装位置与 IMU→LiDAR 杠杆臂（IMU 已由船尾改到船艏：默认杠杆臂为 0）
 		self.imu_mount_position = str(rospy.get_param("~imu_mount_position", "bow")).strip().lower()
 		self.bow_distance_m = float(rospy.get_param("~bow_distance_m", float("nan")))
